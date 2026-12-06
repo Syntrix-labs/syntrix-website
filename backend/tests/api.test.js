@@ -274,7 +274,7 @@ test("admin can create, list, update, and delete team members", async () => {
 // ---------- team meetings (internal) ----------
 test("admin can create, list, and delete a team meeting", async () => {
   const create = await request(app).post("/api/team-meetings").set("x-auth-token", admin.token)
-    .send({ title: "Sprint sync", date: "2026-10-05", time: "10:00", agenda: "planning" });
+    .send({ title: "Sprint sync", date: "2031-10-05", time: "10:00", agenda: "planning" });
   assert.equal(create.status, 201);
   const id = create.body.meeting._id;
 
@@ -1121,4 +1121,45 @@ test("team members only see meetings of their own clients", async () => {
   assert.ok(!designerView.body.some((m) => String(m.client?._id) === client.id));
   const adminView = await request(app).get("/api/meetings/admin/all").set("x-auth-token", admin.token);
   assert.ok(adminView.body.some((m) => String(m.client?._id) === client.id));
+});
+
+// ---------- team meetings: times, invitees, permissions, reminders ----------
+test("team meetings: real times, invite-only visibility, who can change them, reminders", async () => {
+  const tm = (token) => request(app).get("/api/team-meetings").set("x-auth-token", token);
+  const create = await request(app).post("/api/team-meetings").set("x-auth-token", admin.token)
+    .send({ title: "Design crit", date: "2031-11-05", time: "18:30", duration: 60, attendees: ["Riya@syntrix.test"], link: "https://meet.google.com/des-ign" });
+  assert.equal(create.status, 201);
+  assert.equal(create.body.meeting.startsAt, "2031-11-05T13:00:00.000Z");
+  assert.equal(create.body.meeting.endsAt, "2031-11-05T14:00:00.000Z");
+  assert.deepEqual(create.body.meeting.attendees, ["riya@syntrix.test"]);
+  const id = create.body.meeting._id;
+
+  // only invitees (and admins) see an invite-only meeting
+  assert.ok((await tm(work.designerToken)).body.some((m) => m._id === id));
+  assert.ok(!(await tm(work.devToken)).body.some((m) => m._id === id));
+  const people = await request(app).get("/api/team-meetings/people").set("x-auth-token", work.devToken);
+  assert.ok(people.body.some((p) => p.email === "riya@syntrix.test"));
+
+  // past times are refused
+  assert.equal((await request(app).post("/api/team-meetings").set("x-auth-token", admin.token).send({ title: "Old", date: "2020-01-01", time: "10:00" })).status, 400);
+
+  // only the organiser or an admin can change / cancel
+  assert.equal((await request(app).put(`/api/team-meetings/${id}`).set("x-auth-token", work.designerToken).send({ time: "19:00" })).status, 403);
+  const own = await request(app).post("/api/team-meetings").set("x-auth-token", work.designerToken).send({ title: "Moodboard pass", date: "2031-11-06", time: "11:00" });
+  assert.equal(own.body.meeting.createdBy.email, "riya@syntrix.test");
+  const moved = await request(app).put(`/api/team-meetings/${own.body.meeting._id}`).set("x-auth-token", work.designerToken).send({ time: "12:00", duration: 45 });
+  assert.equal(moved.status, 200);
+  assert.equal(moved.body.meeting.endsAt, "2031-11-06T07:15:00.000Z");
+  assert.equal((await request(app).delete(`/api/team-meetings/${own.body.meeting._id}`).set("x-auth-token", work.devToken)).status, 403);
+  assert.equal((await request(app).delete(`/api/team-meetings/${own.body.meeting._id}`).set("x-auth-token", work.designerToken)).status, 200);
+
+  // 15-minute reminder, once
+  const { runTeamMeetingReminders } = require("../routes/teamMeetings");
+  const soon = new Date(Date.now() + 10 * 60000 + 330 * 60000);
+  const s = await request(app).post("/api/team-meetings").set("x-auth-token", admin.token)
+    .send({ title: "Standup", date: soon.toISOString().slice(0, 10), time: soon.toISOString().slice(11, 16), duration: 15 });
+  assert.equal(s.status, 201);
+  assert.equal(await runTeamMeetingReminders(), 1);
+  assert.equal(await runTeamMeetingReminders(), 0);
+  await request(app).delete(`/api/team-meetings/${id}`).set("x-auth-token", admin.token);
 });

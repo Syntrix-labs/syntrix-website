@@ -103,7 +103,11 @@ export function spanLabel(ms: number) {
   }
   const d = Math.floor(a / DAY);
   const h = Math.floor((a % DAY) / HOUR);
-  if (d >= 3 || !h) return `${d} day${d === 1 ? "" : "s"}`;
+  if (d >= 2) {
+    const days = Math.round(a / DAY);
+    return `${days} days`;
+  }
+  if (!h) return `${d} day`;
   return `${d} day${d === 1 ? "" : "s"} ${h} h`;
 }
 
