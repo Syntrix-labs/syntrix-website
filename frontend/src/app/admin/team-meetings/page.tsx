@@ -105,6 +105,7 @@ export default function TeamMeetingsPage() {
   const [saving, setSaving] = useState(false);
   const [showAllPast, setShowAllPast] = useState(false);
   const [autoMeet, setAutoMeet] = useState(false);
+  const [google, setGoogle] = useState<{ configured?: boolean; connected?: boolean; email?: string; error?: string | null }>({});
   const now = useNow(30000);
   const zone = useMemo(() => viewerZone(), []);
 
@@ -113,7 +114,10 @@ export default function TeamMeetingsPage() {
     Promise.all([
       load(),
       apiGet<Person[]>("/api/team-meetings/people", []).then(setPeople),
-      apiGet<{ connected?: boolean; error?: string | null }>("/api/meetings/google/status", {}).then((g) => setAutoMeet(Boolean(g.connected && !g.error))),
+      apiGet<{ configured?: boolean; connected?: boolean; email?: string; error?: string | null }>("/api/meetings/google/status", {}).then((g) => {
+        setGoogle(g);
+        setAutoMeet(Boolean(g.connected && !g.error));
+      }),
       apiGet<{ email?: string; isAdmin?: boolean }>("/api/auth/me", {}).then((u) => setMe({ email: (u.email || "").toLowerCase(), isAdmin: Boolean(u.isAdmin) })),
     ]).finally(() => setLoading(false));
   }, []);
@@ -189,6 +193,28 @@ export default function TeamMeetingsPage() {
           title="Team meetings"
           description="Internal calls for the Syntrix team. Everyone invited gets an email invite and a phone notification, plus a reminder 15 minutes before."
         />
+
+        {/* ---------- Google Meet ---------- */}
+        {google.configured && (autoMeet || me.isAdmin) && (
+          <div className={`mb-4 flex flex-wrap items-center gap-3 rounded-2xl border px-4 py-3 ${autoMeet ? "border-emerald-300/20 bg-emerald-500/[0.06]" : "border-amber-300/30 bg-amber-400/[0.07]"}`}>
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/90 text-lg text-[#1a73e8]">
+              <i className="ti ti-brand-google-filled" aria-hidden />
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="text-sm text-white">{autoMeet ? "Google Meet links are made automatically" : "Automatic Google Meet links are off"}</p>
+              <p className="text-xs leading-snug text-emerald-50/50">
+                {autoMeet
+                  ? "Leave the link empty when scheduling — everyone invited is added to the Meet and can join without waiting."
+                  : google.error || "Connect Google Calendar on the Meetings page to turn them on."}
+              </p>
+            </div>
+            {!autoMeet && me.isAdmin && (
+              <a href="/admin/meetings" className={`${primary} w-full justify-center sm:w-auto`}>
+                {google.error ? "Reconnect" : "Connect"}
+              </a>
+            )}
+          </div>
+        )}
 
         {/* ---------- schedule ---------- */}
         <div className="mb-8 rounded-3xl border border-emerald-300/20 bg-gradient-to-br from-emerald-500/10 to-emerald-950/30 p-5 backdrop-blur-sm md:p-6">
