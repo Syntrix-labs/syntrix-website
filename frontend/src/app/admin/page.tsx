@@ -8,6 +8,7 @@ import StatCard from "@/components/ui/StatCard";
 import { BentoGrid, BentoCard } from "@/components/dashboard/Bento";
 import { DashboardSkeleton } from "@/components/dashboard/States";
 import { apiGet } from "@/lib/api";
+import { type Meeting, isActive, phaseOf } from "@/lib/meetings";
 
 type Summary = {
   totalClients: number;
@@ -18,7 +19,6 @@ type Summary = {
   teamMembers: number;
 };
 type Project = { trackingStage?: string };
-type Meeting = { status?: string };
 type Payment = { status?: string };
 
 const fallback: Summary = {
@@ -59,10 +59,12 @@ export default function AdminPage() {
       apiGet<unknown[]>("/api/uploads/admin/all", []),
     ])
       .then(([sum, projects, meetings, payments, uploads]) => {
-        setSummary(sum);
+        // Upcoming = confirmed meetings that haven't ended yet (worked out from their real times).
+        const now = Date.now();
+        setSummary({ ...sum, upcomingMeetings: meetings.filter((m) => isActive(phaseOf(m, now))).length });
         setStageCounts(stages.map((s) => projects.filter((p) => (p.trackingStage || "Created") === s).length));
         setAttention({
-          requests: meetings.filter((m) => m.status === "Requested").length,
+          requests: meetings.filter((m) => phaseOf(m) === "requested").length,
           due: payments.filter((p) => p.status !== "Paid").length,
           docs: uploads.length,
         });

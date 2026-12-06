@@ -7,6 +7,7 @@ import { BentoGrid, BentoCard } from "@/components/dashboard/Bento";
 import CountUp from "@/components/ui/CountUp";
 import ProgressRing from "@/components/ui/ProgressRing";
 import { DashboardSkeleton } from "@/components/dashboard/States";
+import { type Meeting, isActive, phaseOf } from "@/lib/meetings";
 import { apiGet } from "@/lib/api";
 
 type User = { name?: string };
@@ -30,14 +31,14 @@ export default function DashboardPage() {
     Promise.all([
       apiGet<Project[]>("/api/projects", []),
       apiGet<Item[]>("/api/consultations", []),
-      apiGet<(Project & { status?: string })[]>("/api/meetings", []),
+      apiGet<Meeting[]>("/api/meetings", []),
       apiGet<(Project & { status?: string })[]>("/api/payments", []),
     ]).then(([prj, msgs, mtgs, pays]) => {
       setProjects(prj);
       setStats({
         projects: prj.filter((p) => p.status !== "Completed").length,
         messages: msgs.length,
-        meetings: mtgs.filter((m) => m.status !== "Completed" && m.status !== "Cancelled").length,
+        meetings: mtgs.filter((m) => { const p = phaseOf(m); return isActive(p) || p === "requested"; }).length,
         payments: pays.filter((p) => p.status !== "Paid").length,
       });
     }).finally(() => setLoading(false));

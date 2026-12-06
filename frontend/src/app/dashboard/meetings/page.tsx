@@ -1,120 +1,106 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import DashboardShell from "@/components/layout/DashboardShell";
 import SectionHeader from "@/components/ui/SectionHeader";
 import { DashboardSkeleton } from "@/components/dashboard/States";
 import { apiGet, apiPath, authHeaders } from "@/lib/api";
-
-type Meeting = {
-  _id: string;
-  title: string;
-  date: string;
-  time: string;
-  timezone?: string;
-  status: "Requested" | "Confirmed" | "Completed" | "Cancelled";
-  meetingLink?: string;
-  notes?: string;
-};
-
-const fallback: Meeting[] = [
-  {
-    _id: "demo",
-    title: "Project consultation",
-    date: "Admin will confirm",
-    time: "Requested",
-    timezone: "Your timezone",
-    status: "Requested",
-    notes: "Your meeting requests and confirmed calls will appear here.",
-  },
-];
+import {
+  type Meeting,
+  type Phase,
+  DURATIONS,
+  PLATFORM_ICON,
+  byLatest,
+  bySoonest,
+  dayLabel,
+  isActive,
+  phaseOf,
+  startOf,
+  theirTime,
+  timeRange,
+  todayInput,
+  useNow,
+  viewerZone,
+  zoneLabel,
+} from "@/lib/meetings";
+import { AddToCalendar, DateTile, JoinButton, PhaseBadge, SectionLabel, StartCountdown } from "@/components/meetings/MeetingBits";
 
 const input =
   "w-full rounded-2xl border border-emerald-200/15 bg-emerald-950/50 px-4 py-3 text-sm text-emerald-50/85 outline-none transition placeholder:text-emerald-50/30 focus:border-emerald-400/60";
 
-const parse = (m: Meeting) => {
-  const d = new Date(`${m.date}T${(m.time || "00:00").length === 5 ? m.time : "00:00"}`);
-  return Number.isNaN(d.getTime()) ? null : d;
-};
-const badge = (m: Meeting) => {
-  const d = parse(m);
-  return d ? { mon: d.toLocaleString(undefined, { month: "short" }).toUpperCase(), day: d.getDate() } : { mon: "—", day: "" as number | string };
-};
-const countdown = (m: Meeting) => {
-  const d = parse(m);
-  if (!d) return "";
-  const ms = d.getTime() - Date.now();
-  if (ms < 0) return "in progress / past";
-  const days = Math.floor(ms / 86400000);
-  if (days >= 1) return `in ${days} day${days > 1 ? "s" : ""}`;
-  const hrs = Math.round(ms / 3600000);
-  return hrs <= 1 ? "starting soon" : `in ${hrs} hours`;
-};
-const chip = (s: string) =>
-  s === "Confirmed"
-    ? "bg-emerald-500/20 text-emerald-200"
-    : s === "Requested"
-    ? "bg-amber-500/14 text-amber-200"
-    : s === "Cancelled"
-    ? "bg-red-500/12 text-red-200"
-    : "border border-emerald-200/15 text-emerald-50/50";
+const ZONES = [
+  ["Asia/Kolkata", "India (IST)"],
+  ["Asia/Dubai", "Dubai (GST)"],
+  ["Asia/Singapore", "Singapore"],
+  ["Europe/London", "London"],
+  ["Europe/Berlin", "Central Europe"],
+  ["America/New_York", "New York (ET)"],
+  ["America/Los_Angeles", "Los Angeles (PT)"],
+  ["Australia/Sydney", "Sydney"],
+  ["UTC", "UTC"],
+];
+
+async function post(path: string, body: unknown) {
+  try {
+    const res = await fetch(apiPath(path), { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify(body) });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, data };
+  } catch {
+    return { ok: false, data: { message: "Couldn't reach the server — please try again." } };
+  }
+}
 
 export default function MeetingsPage() {
-  const [meetings, setMeetings] = useState<Meeting[]>(fallback);
-  const [date, setDate] = useState("");
-  const [time, setTime] = useState("");
-  const [timezone, setTimezone] = useState("Asia/Kolkata");
-  const [notes, setNotes] = useState("");
-  const [msg, setMsg] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [loading, setLoading] = useState(true);
+  const [showPast, setShowPast] = useState(false);
+  // "Request a call" form
+  const zone = useMemo(() => viewerZone(), []);
+  const [form, setForm] = useState({ title: "", date: "", time: "", duration: 30, timezone: "Asia/Kolkata", notes: "" });
+  const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+  // ticks every second while something is close, otherwise every 30 s
+  const [fast, setFast] = useState(false);
+  const now = useNow(fast ? 1000 : 30000);
 
-  const loadMeetings = () => apiGet<Meeting[]>("/api/meetings", fallback).then(setMeetings);
+  const load = () => apiGet<Meeting[]>("/api/meetings", []).then(setMeetings);
   useEffect(() => {
-    loadMeetings().finally(() => setLoading(false));
-  }, []);
+    setForm((f) => ({ ...f, timezone: zone }));
+    load().finally(() => setLoading(false));
+    // keep in step if the team changes something while the page is open
+    const id = setInterval(() => document.visibilityState === "visible" && load(), 60000);
+    return () => clearInterval(id);
+  }, [zone]);
 
-  const book = async () => {
-    if (!date || !time) {
-      setMsg("Choose a date and time first.");
-      return;
-    }
+  const withPhase = meetings.map((m) => ({ m, phase: phaseOf(m, now) }));
+  const active = withPhase.filter((x) => isActive(x.phase)).sort((a, b) => bySoonest(a.m, b.m));
+  const featured = active[0];
+  const laterUpcoming = active.slice(1);
+  const requests = withPhase.filter((x) => x.phase === "requested").sort((a, b) => bySoonest(a.m, b.m));
+  const past = withPhase.filter((x) => !isActive(x.phase) && x.phase !== "requested").sort((a, b) => byLatest(a.m, b.m));
+
+  const featuredStart = featured ? startOf(featured.m)?.getTime() ?? 0 : 0;
+  const needFast = Boolean(featured && featuredStart - now < 86400000);
+  useEffect(() => setFast(needFast), [needFast]);
+
+  const request = async () => {
+    if (!form.date || !form.time) return setMsg({ text: "Pick a date and a time.", error: true });
     setBusy(true);
-    setMsg("");
-    const payload = { title: "Client consultation", date, time, timezone, notes };
-    const temp: Meeting = { _id: `temp-${Date.now()}`, status: "Requested", ...payload };
-    setMeetings((prev) => [...prev.filter((m) => m._id !== "demo"), temp]); // instant
-    setDate("");
-    setTime("");
-    setNotes("");
-    try {
-      const res = await fetch(apiPath("/api/meetings/book"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: JSON.stringify(payload),
-      });
-      if (res.ok) {
-        setMsg("Request sent — we'll confirm it shortly.");
-        loadMeetings();
-      } else {
-        setMsg("Could not send the request. Please try again.");
-        setMeetings((prev) => prev.filter((m) => m._id !== temp._id));
-      }
-    } catch {
-      setMsg("Server error. Please try again in a moment.");
-      setMeetings((prev) => prev.filter((m) => m._id !== temp._id));
-    } finally {
-      setBusy(false);
-    }
+    setMsg(null);
+    const { ok, data } = await post("/api/meetings/book", { ...form, title: form.title.trim() || "Client consultation" });
+    setBusy(false);
+    if (!ok) return setMsg({ text: data.message || "Couldn't send the request — please try again.", error: true });
+    setForm((f) => ({ ...f, title: "", date: "", time: "", notes: "" }));
+    setMsg({ text: "Request sent! We'll confirm it soon — you'll get a message in Chat." });
+    load();
   };
 
-  const byTime = (a: Meeting, b: Meeting) => (parse(a)?.getTime() || 0) - (parse(b)?.getTime() || 0);
-  const upcoming = meetings.filter((m) => m.status === "Confirmed").sort(byTime);
-  const pending = meetings.filter((m) => m.status === "Requested");
-  const past = meetings.filter((m) => m.status === "Completed" || m.status === "Cancelled");
-  const next = upcoming[0];
-  const restUpcoming = upcoming.slice(1);
+  const cancel = async (m: Meeting, reason: string) => {
+    const { ok, data } = await post(`/api/meetings/${m._id}/cancel`, { reason });
+    if (ok) setMeetings((prev) => prev.map((x) => (x._id === m._id ? { ...x, ...data.meeting } : x)));
+    return ok ? null : data.message || "Couldn't cancel — please try again.";
+  };
 
   if (loading) {
     return (
@@ -126,82 +112,124 @@ export default function MeetingsPage() {
 
   return (
     <DashboardShell>
-      <motion.div initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.7 }}>
+      <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5 }}>
         <SectionHeader
           icon="calendar"
           eyebrow="Meetings"
-          title="Your calls & scheduling"
-          description="Request a meeting in your timezone. Once Syntrix confirms it, your call and join link appear here automatically."
+          title="Your meetings"
+          description="See when you're meeting the Syntrix team, join with one tap, or ask for a new time."
         />
 
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
-          {/* agenda */}
-          <div className="space-y-6 xl:col-span-2">
-            {next ? (
-              <motion.div
-                initial={{ opacity: 0, y: 16 }}
-                whileInView={{ opacity: 1, y: 0 }}
-                viewport={{ once: true }}
-                transition={{ duration: 0.6, ease: [0.16, 1, 0.3, 1] }}
-                className="rounded-3xl border border-emerald-400/30 bg-emerald-400/10 p-6 backdrop-blur-md"
-              >
-                <div className="mb-2 flex items-center gap-3">
-                  <span className={`rounded-full px-3 py-1 text-[11px] ${chip("Confirmed")}`}>Confirmed</span>
-                  <span className="ml-auto text-xs text-emerald-100/70">{countdown(next)}</span>
-                </div>
-                <p className="text-xl font-light text-white">{next.title}</p>
-                <p className="mt-1 text-sm text-emerald-50/65">
-                  <i className="ti ti-calendar" aria-hidden /> {next.date} · {next.time} ({next.timezone || "Asia/Kolkata"})
-                </p>
-                {next.notes && <p className="mt-1 text-xs text-emerald-50/45">{next.notes}</p>}
-                {next.meetingLink && next.meetingLink.startsWith("http") ? (
-                  <a
-                    href={next.meetingLink}
-                    target="_blank"
-                    className="mt-4 inline-flex items-center gap-2 rounded-xl bg-emerald-500/90 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-emerald-400"
-                  >
-                    <i className="ti ti-video" aria-hidden /> Join meeting
-                  </a>
-                ) : (
-                  <p className="mt-4 text-xs text-emerald-100/55">The join link will appear here once your team adds it.</p>
-                )}
-              </motion.div>
+          <div className="space-y-7 xl:col-span-2">
+            {featured ? (
+              <FeaturedMeeting meeting={featured.m} phase={featured.phase} now={now} onCancel={cancel} />
             ) : (
-              <div className="rounded-3xl border border-emerald-200/12 bg-emerald-950/30 p-6 text-sm font-light text-emerald-50/60 backdrop-blur-md">
-                No confirmed calls yet — request one from the panel and we'll lock it in.
+              <div className="rounded-3xl border border-emerald-200/12 bg-emerald-950/30 p-6 backdrop-blur-md">
+                <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-emerald-400/15 text-xl text-emerald-200">
+                  <i className="ti ti-calendar-event" aria-hidden />
+                </span>
+                <p className="mt-4 text-lg font-light text-white">No meetings booked</p>
+                <p className="mt-1 text-sm font-light text-emerald-50/55">
+                  {requests.length ? "We'll confirm your request soon." : "Pick a time that suits you and we'll confirm it."}
+                </p>
               </div>
             )}
 
-            <MeetingList title="Pending approval" items={pending} />
-            {restUpcoming.length > 0 && <MeetingList title="More upcoming" items={restUpcoming} />}
-            <MeetingList title="Past" items={past} muted />
+            {requests.length > 0 && (
+              <div>
+                <SectionLabel count={requests.length} tone="amber">Waiting for confirmation</SectionLabel>
+                <div className="space-y-3">
+                  {requests.map(({ m, phase }) => (
+                    <MeetingRow key={m._id} meeting={m} phase={phase} now={now} onCancel={cancel} />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {laterUpcoming.length > 0 && (
+              <div>
+                <SectionLabel count={laterUpcoming.length}>Coming up</SectionLabel>
+                <div className="space-y-3">
+                  {laterUpcoming.map(({ m, phase }) => (
+                    <MeetingRow key={m._id} meeting={m} phase={phase} now={now} onCancel={cancel} />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {past.length > 0 && (
+              <div>
+                <SectionLabel count={past.length}>Past meetings</SectionLabel>
+                <div className="space-y-3">
+                  {(showPast ? past : past.slice(0, 4)).map(({ m, phase }) => (
+                    <MeetingRow key={m._id} meeting={m} phase={phase} now={now} />
+                  ))}
+                </div>
+                {past.length > 4 && (
+                  <button onClick={() => setShowPast((v) => !v)} className="mt-3 text-sm text-emerald-300 hover:text-emerald-200">
+                    {showPast ? "Show less" : `Show all ${past.length}`}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* booking */}
-          <div className="h-fit rounded-3xl border border-emerald-200/12 bg-emerald-950/30 p-6 backdrop-blur-md">
-            <h2 className="mb-5 text-xl font-light tracking-wide">Book a call</h2>
-            <label className="mb-1 block text-xs text-emerald-50/55">Date</label>
-            <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={`${input} mb-4`} />
-            <label className="mb-1 block text-xs text-emerald-50/55">Time</label>
-            <input type="time" value={time} onChange={(e) => setTime(e.target.value)} className={`${input} mb-4`} />
-            <label className="mb-1 block text-xs text-emerald-50/55">Timezone</label>
-            <select value={timezone} onChange={(e) => setTimezone(e.target.value)} className={`${input} mb-4`}>
-              <option value="Asia/Kolkata">India · IST</option>
-              <option value="UTC">UTC</option>
-              <option value="America/New_York">New York</option>
-              <option value="Europe/London">London</option>
-              <option value="Asia/Dubai">Dubai</option>
-              <option value="Asia/Singapore">Singapore</option>
+          {/* ---------- request a call ---------- */}
+          <div className="h-fit rounded-3xl border border-emerald-200/12 bg-emerald-950/30 p-5 backdrop-blur-md md:p-6 xl:sticky xl:top-6">
+            <h2 className="text-xl font-light tracking-wide">Request a call</h2>
+            <p className="mb-5 mt-1 text-sm font-light text-emerald-50/50">Pick a time that suits you — we&apos;ll confirm it and send the joining link.</p>
+
+            <label className="mb-1 block text-xs text-emerald-50/55">What would you like to discuss?</label>
+            <input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Homepage design review" maxLength={120} className={`${input} mb-4`} />
+
+            <div className="mb-4 grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-xs text-emerald-50/55">Date</label>
+                <input type="date" min={todayInput()} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} className={input} />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-emerald-50/55">Time</label>
+                <input type="time" value={form.time} onChange={(e) => setForm({ ...form, time: e.target.value })} className={input} />
+              </div>
+            </div>
+
+            <label className="mb-1.5 block text-xs text-emerald-50/55">Length</label>
+            <div className="mb-4 flex flex-wrap gap-2">
+              {DURATIONS.filter((d) => d <= 60).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setForm({ ...form, duration: d })}
+                  className={`rounded-full border px-3.5 py-1.5 text-xs transition ${
+                    form.duration === d ? "border-emerald-400/60 bg-emerald-500/20 text-white" : "border-emerald-200/15 text-emerald-50/60 hover:border-emerald-300/40"
+                  }`}
+                >
+                  {d} min
+                </button>
+              ))}
+            </div>
+
+            <label className="mb-1 block text-xs text-emerald-50/55">Your timezone</label>
+            <select value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} className={`${input} mb-4`}>
+              {!ZONES.some(([z]) => z === zone) && <option value={zone}>{zone.replace(/_/g, " ")} ({zoneLabel(zone)})</option>}
+              {ZONES.map(([z, label]) => (
+                <option key={z} value={z}>
+                  {label}
+                </option>
+              ))}
             </select>
-            <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="What do you want to discuss?" className={`${input} mb-4 min-h-24`} />
+
+            <textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="Anything we should prepare? (optional)" rows={3} className={`${input} mb-4`} />
+
             <button
-              onClick={book}
+              onClick={request}
               disabled={busy}
               className="w-full rounded-2xl bg-emerald-500/90 py-3 font-medium tracking-wide text-white transition hover:bg-emerald-400 active:scale-[0.98] disabled:opacity-60"
             >
-              {busy ? "Sending…" : "Request schedule"}
+              {busy ? "Sending…" : "Request this time"}
             </button>
-            {msg && <p className="mt-3 text-center text-xs text-emerald-200">{msg}</p>}
+            {msg && <p className={`mt-3 text-center text-sm ${msg.error ? "text-red-300" : "text-emerald-200"}`}>{msg.text}</p>}
           </div>
         </div>
       </motion.div>
@@ -209,36 +237,129 @@ export default function MeetingsPage() {
   );
 }
 
-function MeetingList({ title, items, muted }: { title: string; items: Meeting[]; muted?: boolean }) {
-  if (!items.length) return null;
+type CancelFn = (m: Meeting, reason: string) => Promise<string | null>;
+
+/** The next meeting, front and centre: countdown, join, add to calendar. */
+function FeaturedMeeting({ meeting, phase, now, onCancel }: { meeting: Meeting; phase: Phase; now: number; onCancel: CancelFn }) {
+  const start = startOf(meeting);
+  const other = theirTime(meeting);
+  const live = phase === "live";
   return (
-    <div>
-      <p className="mb-3 font-mono text-[11px] uppercase tracking-[0.25em] text-emerald-100/45">{title}</p>
-      <div className="space-y-3">
-        {items.map((m, i) => {
-          const b = badge(m);
-          return (
-            <motion.div
-              key={m._id}
-              initial={{ opacity: 0, y: 12 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true, margin: "-30px" }}
-              transition={{ duration: 0.45, delay: i * 0.05 }}
-              className={`flex items-center gap-4 rounded-2xl border border-emerald-200/10 bg-emerald-950/40 p-3.5 ${muted ? "opacity-70" : ""}`}
-            >
-              <div className="w-12 shrink-0 rounded-xl bg-emerald-900/50 py-1.5 text-center">
-                <span className="block font-mono text-[9px] tracking-wide text-emerald-100/50">{b.mon}</span>
-                <span className="block text-lg font-light text-white">{b.day}</span>
-              </div>
-              <div className="min-w-0">
-                <p className="truncate text-sm font-light text-white">{m.title}</p>
-                <p className="truncate text-xs text-emerald-50/50">{m.time} · {m.timezone || "Asia/Kolkata"}</p>
-              </div>
-              <span className={`ml-auto shrink-0 rounded-full px-3 py-1 text-[10.5px] ${chip(m.status)}`}>{m.status}</span>
-            </motion.div>
-          );
-        })}
+    <motion.div
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      className={`relative overflow-hidden rounded-3xl border p-5 backdrop-blur-md md:p-7 ${
+        live ? "border-red-400/35 bg-gradient-to-br from-red-500/15 to-emerald-950/50" : "border-emerald-400/30 bg-gradient-to-br from-emerald-500/15 to-emerald-950/40"
+      }`}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="font-mono text-[10px] uppercase tracking-[0.3em] text-emerald-100/50">{live ? "Happening now" : "Your next meeting"}</p>
+        <span className="ml-auto">
+          <PhaseBadge meeting={meeting} phase={phase} now={now} size="md" />
+        </span>
       </div>
+      <h2 className="mt-3 text-2xl font-light tracking-wide text-white md:text-3xl">{meeting.title}</h2>
+      <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-emerald-50/70">
+        <span>
+          <i className="ti ti-calendar" aria-hidden /> {start ? `${dayLabel(start, now)}, ${start.toLocaleDateString(undefined, { day: "numeric", month: "long" })}` : meeting.date}
+        </span>
+        <span>
+          <i className="ti ti-clock" aria-hidden /> {timeRange(meeting)}
+        </span>
+        <span>
+          <i className={`ti ${PLATFORM_ICON[meeting.meetingPlatform || "Google Meet"] || "ti-video"}`} aria-hidden /> {meeting.meetingPlatform || "Google Meet"}
+        </span>
+      </p>
+      {other && <p className="mt-1 text-xs text-emerald-50/40">Booked as {other}</p>}
+
+      {(phase === "upcoming" || phase === "soon") && (
+        <div className="mt-5">
+          <StartCountdown meeting={meeting} now={now} />
+        </div>
+      )}
+      {phase === "soon" && <p className="mt-3 text-sm text-amber-100/90">Starting very soon — join a minute early to check your mic and camera.</p>}
+      {live && <p className="mt-4 text-sm text-red-100/90">Your meeting has started — the team is waiting for you.</p>}
+
+      {meeting.notes && <p className="mt-4 rounded-2xl border-l-2 border-emerald-400/50 bg-emerald-950/40 px-4 py-2.5 text-sm font-light text-emerald-50/70">{meeting.notes}</p>}
+
+      <div className="mt-5 flex flex-wrap items-center gap-2">
+        <JoinButton meeting={meeting} phase={phase} />
+        <AddToCalendar meeting={meeting} />
+        {!live && <CancelLink meeting={meeting} onCancel={onCancel} label="Can't make it?" />}
+      </div>
+    </motion.div>
+  );
+}
+
+function MeetingRow({ meeting, phase, now, onCancel }: { meeting: Meeting; phase: Phase; now: number; onCancel?: CancelFn }) {
+  const start = startOf(meeting);
+  const dim = phase === "ended" || phase === "completed" || phase === "cancelled" || phase === "expired";
+  return (
+    <div className={`rounded-2xl border border-emerald-200/10 bg-emerald-950/40 p-3.5 ${dim ? "opacity-75" : ""}`}>
+      <div className="flex items-center gap-3.5">
+        <DateTile date={start} phase={phase} />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm text-white">{meeting.title}</p>
+          <p className="truncate text-xs text-emerald-50/50">
+            {start ? `${dayLabel(start, now)} · ` : ""}
+            {timeRange(meeting)} · {meeting.duration || 45} min
+          </p>
+          <div className="mt-1.5 sm:hidden">
+            <PhaseBadge meeting={meeting} phase={phase} now={now} />
+          </div>
+        </div>
+        <div className="hidden sm:block">
+          <PhaseBadge meeting={meeting} phase={phase} now={now} />
+        </div>
+      </div>
+      {phase === "expired" && <p className="mt-2 text-xs text-emerald-50/45">This time passed before we could confirm it — please request a new time.</p>}
+      {phase === "cancelled" && meeting.cancelReason && <p className="mt-2 text-xs text-emerald-50/45">Reason: {meeting.cancelReason}</p>}
+      {(isActive(phase) || phase === "requested") && onCancel && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-emerald-200/8 pt-3">
+          <JoinButton meeting={meeting} phase={phase} />
+          {isActive(phase) && <AddToCalendar meeting={meeting} />}
+          {phase !== "live" && <CancelLink meeting={meeting} onCancel={onCancel} label={phase === "requested" ? "Withdraw request" : "Cancel"} />}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** "Cancel" that asks first (with an optional reason). */
+function CancelLink({ meeting, onCancel, label }: { meeting: Meeting; onCancel: CancelFn; label: string }) {
+  const [asking, setAsking] = useState(false);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  if (!asking) {
+    return (
+      <button onClick={() => setAsking(true)} className="rounded-xl px-3 py-2.5 text-sm text-emerald-50/50 transition hover:text-red-200">
+        {label}
+      </button>
+    );
+  }
+  return (
+    <div className="mt-1 w-full space-y-2 rounded-2xl border border-red-400/25 bg-red-500/[0.06] p-3">
+      <p className="text-sm text-red-100/85">{meeting.status === "Requested" ? "Withdraw this request?" : "Cancel this meeting? The team will be told."}</p>
+      <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reason (optional)" className={`${input} py-2`} />
+      <div className="flex gap-2">
+        <button
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            const err = await onCancel(meeting, reason.trim());
+            setBusy(false);
+            if (err) setError(err);
+          }}
+          className="rounded-xl bg-red-500/80 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-500 disabled:opacity-60"
+        >
+          {busy ? "Cancelling…" : "Yes, cancel"}
+        </button>
+        <button onClick={() => setAsking(false)} className="rounded-xl px-4 py-2 text-sm text-emerald-50/60 hover:text-white">
+          Keep it
+        </button>
+      </div>
+      {error && <p className="text-xs text-red-300">{error}</p>}
     </div>
   );
 }

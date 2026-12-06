@@ -198,7 +198,7 @@ test("client can add and list tasks on their project", async () => {
 // ---------- meetings ----------
 test("client books a meeting; admin confirms it", async () => {
   const book = await request(app).post("/api/meetings/book").set("x-auth-token", client.token)
-    .send({ date: "2026-07-01", time: "15:00", notes: "Kickoff" });
+    .send({ date: "2031-07-01", time: "15:00", notes: "Kickoff" });
   assert.equal(book.status, 201);
   meetingId = book.body.meeting._id;
 
@@ -208,7 +208,8 @@ test("client books a meeting; admin confirms it", async () => {
   const confirm = await request(app).put(`/api/meetings/${meetingId}`).set("x-auth-token", admin.token).send({ status: "Confirmed" });
   assert.equal(confirm.status, 200);
   assert.equal(confirm.body.meeting.status, "Confirmed");
-  assert.ok(confirm.body.meeting.meetingLink); // default link applied
+  assert.ok(confirm.body.meeting.confirmedAt);
+  assert.equal(confirm.body.meeting.startsAt, "2031-07-01T09:30:00.000Z"); // 15:00 IST
 });
 
 // ---------- payments ----------
@@ -311,13 +312,13 @@ test("adding a team member with email provisions a team account (temp pw 123456)
 test("team member only sees client meetings they are assigned to", async () => {
   // Admin schedules a client meeting and invites the team member to join.
   const assigned = await request(app).post("/api/meetings").set("x-auth-token", admin.token)
-    .send({ client: client.id, title: "Kickoff", date: "2026-07-01", time: "15:00", assignees: ["MATE@syntrix.test"] });
+    .send({ client: client.id, title: "Kickoff", date: "2031-07-01", time: "15:00", assignees: ["MATE@syntrix.test"] });
   assert.equal(assigned.status, 201);
   assert.deepEqual(assigned.body.meeting.assignees, ["mate@syntrix.test"]); // normalized
 
   // A second meeting the team member is NOT invited to.
   await request(app).post("/api/meetings").set("x-auth-token", admin.token)
-    .send({ client: client.id, title: "Private", date: "2026-07-02", time: "16:00" });
+    .send({ client: client.id, title: "Private", date: "2031-07-02", time: "16:00" });
 
   const mine = await request(app).get("/api/meetings/assigned").set("x-auth-token", teamToken);
   assert.equal(mine.status, 200);
@@ -950,7 +951,7 @@ test("admin schedules a meeting: client sees it, gets a chat message and one ema
   const res = await request(app).post("/api/meetings").set("x-auth-token", admin.token).send({
     client: client.id,
     title: "Design review",
-    date: "2026-11-05",
+    date: "2031-11-05",
     time: "18:30",
     meetingPlatform: "Google Meet",
     meetingLink: "https://meet.google.com/abc-defg-hij",
@@ -968,7 +969,7 @@ test("admin schedules a meeting: client sees it, gets a chat message and one ema
   const msg = chat.body.find((m) => /Meeting scheduled: "Design review"/.test(m.message));
   assert.ok(msg, "client gets a chat message");
   assert.match(msg.message, /https:\/\/meet\.google\.com\/abc-defg-hij/);
-  assert.match(msg.message, /5 Nov 2026/);
+  assert.match(msg.message, /5 Nov 2031/);
   assert.ok(msg.emailedAt, "no second (reminder) email for it");
 
   assert.equal(sent.length, 1);
@@ -976,7 +977,7 @@ test("admin schedules a meeting: client sees it, gets a chat message and one ema
   assert.match(sent[0].subject, /Design review/);
   assert.match(sent[0].html, /calendar\.google\.com/);
   // 18:30 IST = 13:00 UTC
-  assert.match(decodeURIComponent(sent[0].text), /20261105T130000Z\/20261105T134500Z/);
+  assert.match(decodeURIComponent(sent[0].text), /20311105T130000Z\/20311105T134500Z/);
 });
 
 test("scheduling validates the client, the date/time, and team access", async () => {
@@ -988,4 +989,136 @@ test("scheduling validates the client, the date/time, and team access", async ()
   // a team member with no project for this client can't arrange meetings with them
   assert.equal((await bad({ client: client.id, title: "x", date: "2026-11-05", time: "10:00" }, work.designerToken)).status, 403);
   assert.equal((await bad({ client: client.id, title: "x", date: "2026-11-05", time: "10:00" }, client.token)).status, 403);
+});
+
+// ---------- meeting times, status changes, cancellations & reminders ----------
+const meet = { sent: [] };
+// date + time strings in IST for an instant `ms` from now
+const istIn = (ms) => {
+  const d = new Date(Date.now() + ms + 330 * 60000);
+  return { date: d.toISOString().slice(0, 10), time: d.toISOString().slice(11, 16) };
+};
+const DAY = 86400000;
+const meetingMsgs = async () =>
+  (await request(app).get("/api/consultations").set("x-auth-token", client.token)).body.map((m) => m.message);
+
+test("meetings carry real start/end times, in the timezone they were booked in", async () => {
+  require("../utils/meetingNotice").mailer.send = async (mail) => {
+    meet.sent.push(mail);
+    return true;
+  };
+  const ny = await request(app).post("/api/meetings/book").set("x-auth-token", client.token)
+    .send({ title: "Scope chat", date: "2031-12-01", time: "10:00", timezone: "America/New_York", duration: 30 });
+  assert.equal(ny.status, 201);
+  assert.equal(ny.body.meeting.startsAt, "2031-12-01T15:00:00.000Z"); // 10:00 EST
+  assert.equal(ny.body.meeting.endsAt, "2031-12-01T15:30:00.000Z");
+  meet.requestId = ny.body.meeting._id;
+
+  const past = await request(app).post("/api/meetings/book").set("x-auth-token", client.token).send({ ...istIn(-3600000) });
+  assert.equal(past.status, 400);
+  assert.match(past.body.message, /already passed/);
+  assert.equal((await request(app).post("/api/meetings/book").set("x-auth-token", client.token).send({ ...istIn(DAY), timezone: "Mars/Base" })).status, 400);
+  assert.equal((await request(app).post("/api/meetings/book").set("x-auth-token", client.token).send({ ...istIn(DAY), duration: 7 })).status, 400);
+});
+
+test("confirming a request tells the client (chat + one email); team can't change meetings", async () => {
+  assert.equal((await request(app).put(`/api/meetings/${meet.requestId}`).set("x-auth-token", teamToken).send({ status: "Confirmed" })).status, 403);
+  meet.sent.length = 0;
+  const res = await request(app).put(`/api/meetings/${meet.requestId}`).set("x-auth-token", admin.token)
+    .send({ status: "Confirmed", meetingLink: "https://meet.google.com/xyz-abcd-efg" });
+  assert.equal(res.status, 200);
+  await waitFor(() => meet.sent.length === 1);
+  assert.match(meet.sent[0].subject, /Confirmed: Scope chat/);
+  assert.match(meet.sent[0].subject, /EST/, "time shown in the client's own timezone");
+  assert.ok((await meetingMsgs()).some((m) => /✅ Your meeting is confirmed: "Scope chat"/.test(m)));
+});
+
+test("moving a confirmed meeting sends the new time; adding a link later is chat-only", async () => {
+  meet.sent.length = 0;
+  const moved = await request(app).put(`/api/meetings/${meet.requestId}`).set("x-auth-token", admin.token).send({ date: "2031-12-02", duration: 60 });
+  assert.equal(moved.status, 200);
+  assert.equal(moved.body.meeting.endsAt, "2031-12-02T16:00:00.000Z");
+  await waitFor(() => meet.sent.length === 1);
+  assert.match(meet.sent[0].subject, /New time: Scope chat/);
+  assert.ok((await meetingMsgs()).some((m) => /🔁 Meeting moved: "Scope chat"/.test(m)));
+  assert.equal((await request(app).put(`/api/meetings/${meet.requestId}`).set("x-auth-token", admin.token).send({ date: "2020-01-01" })).status, 400);
+
+  meet.sent.length = 0;
+  await request(app).put(`/api/meetings/${meet.requestId}`).set("x-auth-token", admin.token).send({ meetingLink: "https://zoom.us/j/123" });
+  await waitFor(() => false, 200);
+  assert.equal(meet.sent.length, 0, "no email for a link change");
+  assert.ok((await meetingMsgs()).some((m) => /🔗 Joining link for "Scope chat".*zoom\.us\/j\/123/.test(m)));
+});
+
+test("admin cancels: confirmed → chat + email; declined request → chat only", async () => {
+  meet.sent.length = 0;
+  const cancel = await request(app).put(`/api/meetings/${meet.requestId}`).set("x-auth-token", admin.token)
+    .send({ status: "Cancelled", cancelReason: "Team offsite" });
+  assert.equal(cancel.body.meeting.cancelledBy, "staff");
+  await waitFor(() => meet.sent.length === 1);
+  assert.match(meet.sent[0].subject, /Cancelled: Scope chat/);
+  assert.ok((await meetingMsgs()).some((m) => /❌ Meeting cancelled: "Scope chat".*Team offsite/.test(m)));
+
+  const req2 = await request(app).post("/api/meetings/book").set("x-auth-token", client.token).send({ title: "Quick question", ...istIn(2 * DAY) });
+  meet.sent.length = 0;
+  await request(app).put(`/api/meetings/${req2.body.meeting._id}`).set("x-auth-token", admin.token).send({ status: "Cancelled" });
+  await waitFor(() => false, 200);
+  assert.equal(meet.sent.length, 0);
+  assert.ok((await meetingMsgs()).some((m) => /can't make "Quick question"/.test(m)));
+});
+
+test("clients can cancel their own upcoming meeting, not others' or one that started", async () => {
+  const mk = await request(app).post("/api/meetings").set("x-auth-token", admin.token).send({ client: client.id, title: "Review", ...istIn(3 * DAY) });
+  const id = mk.body.meeting._id;
+  const other = await request(app).post("/api/auth/signup").send({ name: "Other", email: "other-meet@syntrix.test", password: "password123" });
+  assert.equal((await request(app).post(`/api/meetings/${id}/cancel`).set("x-auth-token", other.body.token)).status, 404);
+
+  const res = await request(app).post(`/api/meetings/${id}/cancel`).set("x-auth-token", client.token).send({ reason: "Travelling" });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.meeting.status, "Cancelled");
+  assert.equal(res.body.meeting.cancelledBy, "client");
+  assert.ok((await meetingMsgs()).some((m) => /I cancelled our meeting "Review".*Travelling/.test(m)));
+  assert.equal((await request(app).post(`/api/meetings/${id}/cancel`).set("x-auth-token", client.token)).status, 409);
+
+  const Meeting = require("../models/Meeting");
+  const live = await Meeting.create({ client: client.id, title: "Live one", status: "Confirmed", ...istIn(-5 * 60000), duration: 45 });
+  const r = await request(app).post(`/api/meetings/${live._id}/cancel`).set("x-auth-token", client.token);
+  assert.equal(r.status, 409);
+  assert.match(r.body.message, /already started/);
+  await live.deleteOne();
+});
+
+test("reminders: one email an hour before (if booked well ahead), one push at 15 min", async () => {
+  const { runMeetingReminders } = require("../utils/meetingNotice");
+  const Meeting = require("../models/Meeting");
+  const mk = await request(app).post("/api/meetings").set("x-auth-token", admin.token)
+    .send({ client: client.id, title: "Kickoff call", ...istIn(50 * 60000), meetingLink: "https://meet.google.com/kik-koff" });
+  const id = mk.body.meeting._id;
+  // booked just now → no hour-before email (the booking email is fresh)
+  meet.sent.length = 0;
+  assert.equal((await runMeetingReminders()).emails, 0);
+  // pretend it was booked yesterday
+  await Meeting.updateOne({ _id: id }, { $set: { confirmedAt: new Date(Date.now() - DAY) } });
+  const r1 = await runMeetingReminders();
+  assert.equal(r1.emails, 1);
+  assert.match(meet.sent.at(-1).subject, /Starting in an hour: Kickoff call/);
+  assert.equal((await runMeetingReminders()).emails, 0, "only once");
+
+  const in10 = new Date(Date.now() + 40 * 60000);
+  assert.equal((await runMeetingReminders({ now: in10 })).pushes, 1);
+  assert.equal((await runMeetingReminders({ now: in10 })).pushes, 0, "push only once");
+
+  // moving it re-arms the reminders
+  await request(app).put(`/api/meetings/${id}`).set("x-auth-token", admin.token).send({ ...istIn(2 * DAY) });
+  const after = await Meeting.findById(id);
+  assert.equal(after.reminders?.pushAt, undefined);
+  assert.equal(after.reminders?.emailAt, undefined);
+});
+
+test("team members only see meetings of their own clients", async () => {
+  const designerView = await request(app).get("/api/meetings/admin/all").set("x-auth-token", work.designerToken);
+  assert.equal(designerView.status, 200);
+  assert.ok(!designerView.body.some((m) => String(m.client?._id) === client.id));
+  const adminView = await request(app).get("/api/meetings/admin/all").set("x-auth-token", admin.token);
+  assert.ok(adminView.body.some((m) => String(m.client?._id) === client.id));
 });
