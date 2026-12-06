@@ -129,7 +129,7 @@ export default function TeamMeetingsPage() {
     setMeetings((prev) => [...prev, data.meeting]);
     setForm(emptyForm);
     setShowForm(false);
-    setMsg({ text: `Scheduled. ${form.attendees.length ? "Everyone invited" : "The whole team"} has been notified.` });
+    setMsg({ text: `Scheduled. ${form.attendees.length ? "Everyone invited" : "The whole team"} has been emailed an invite.` });
   };
 
   const update = async (t: TeamMeeting, body: Record<string, unknown>) => {
@@ -179,7 +179,7 @@ export default function TeamMeetingsPage() {
           icon="calendar-event"
           eyebrow="Team meetings"
           title="Team meetings"
-          description="Internal calls for the Syntrix team. Everyone invited gets a notification, and a reminder 15 minutes before."
+          description="Internal calls for the Syntrix team. Everyone invited gets an email invite and a phone notification, plus a reminder 15 minutes before."
         />
 
         {/* ---------- schedule ---------- */}
@@ -400,7 +400,7 @@ function TeamMeetingCard({
               }}
               className={primary}
             >
-              {busy ? "Saving…" : "Move & notify"}
+              {busy ? "Saving…" : "Move & email everyone"}
             </button>
             <button onClick={() => setPanel("")} className={`${btn} text-emerald-50/60 hover:text-white`}>
               Close
@@ -411,7 +411,7 @@ function TeamMeetingCard({
 
       {panel === "cancel" && (
         <div className="mt-3 space-y-2 rounded-2xl border border-red-400/25 bg-red-500/[0.06] p-3">
-          <p className="text-sm text-red-100/85">Cancel this meeting? Everyone invited will be notified.</p>
+          <p className="text-sm text-red-100/85">Cancel this meeting? Everyone invited will get an email.</p>
           <div className="flex gap-2">
             <button disabled={busy} onClick={() => run(() => onRemove(t))} className={`${btn} bg-red-500/80 font-medium text-white hover:bg-red-500`}>
               {busy ? "Cancelling…" : "Cancel meeting"}

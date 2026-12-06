@@ -1163,3 +1163,41 @@ test("team meetings: real times, invite-only visibility, who can change them, re
   assert.equal(await runTeamMeetingReminders(), 0);
   await request(app).delete(`/api/team-meetings/${id}`).set("x-auth-token", admin.token);
 });
+
+test("team meetings email everyone invited (invite, new time, cancelled) with a calendar file", async () => {
+  const sent = [];
+  require("../utils/teamMeetingEmail").mailer.send = async (mail) => {
+    sent.push(mail);
+    return true;
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 150));
+  await settle(); // let the previous test's cancellation email land first
+  sent.length = 0;
+  const create = await request(app).post("/api/team-meetings").set("x-auth-token", admin.token)
+    .send({ title: "Launch review", date: "2031-11-10", time: "17:00", duration: 45, attendees: ["riya@syntrix.test", "arun@syntrix.test"], link: "https://meet.google.com/lau-nchr-evw", agenda: "Go / no-go" });
+  const id = create.body.meeting._id;
+  await settle();
+  assert.equal(sent.length, 1, "one email for the invite");
+  assert.deepEqual([...sent[0].to].sort(), ["arun@syntrix.test", "riya@syntrix.test"], "invitees only, not the organiser");
+  assert.match(sent[0].subject, /Team meeting: Launch review — Mon 10 Nov 2031, 5:00 pm IST/);
+  assert.match(sent[0].html, /Join meeting/);
+  assert.match(sent[0].html, /Riya Sen, Arun Roy|Arun Roy, Riya Sen/);
+  const ics = sent[0].attachments[0];
+  assert.equal(ics.filename, "invite.ics");
+  assert.match(ics.content.toString(), /DTSTART:20311110T113000Z[\s\S]*DTEND:20311110T121500Z/);
+
+  await request(app).put(`/api/team-meetings/${id}`).set("x-auth-token", admin.token).send({ time: "18:00" });
+  await settle();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].subject, /New time: Launch review — .*6:00 pm IST/);
+
+  await request(app).put(`/api/team-meetings/${id}`).set("x-auth-token", admin.token).send({ agenda: "Go / no-go + pricing" });
+  await settle();
+  assert.equal(sent.length, 2, "no email when only the agenda changes");
+
+  await request(app).delete(`/api/team-meetings/${id}`).set("x-auth-token", admin.token);
+  await settle();
+  assert.equal(sent.length, 3);
+  assert.match(sent[2].subject, /Cancelled: Launch review/);
+  assert.match(sent[2].attachments[0].content.toString(), /METHOD:CANCEL[\s\S]*STATUS:CANCELLED/);
+});

@@ -7,6 +7,7 @@ const authMiddleware = require('../middleware/authMiddleware');
 const requireStaff = require('../middleware/staffMiddleware');
 const { adminEmails } = require('../utils/adminAccess');
 const { pushToUsers } = require('../utils/chatNotifier');
+const { emailTeamMeeting } = require('../utils/teamMeetingEmail');
 const { DURATIONS, validTimezone, zonedToUtc, startsAtOf, endsAtOf, whenLabel, tzOf } = require('../utils/meetingTime');
 
 const GRACE_MS = 5 * 60 * 1000;
@@ -31,22 +32,28 @@ async function people() {
   return users.map((u) => ({ id: String(u._id), name: u.name, email: lower(u.email) }));
 }
 
-/** User ids to notify about a meeting: its invitees (or the whole team), minus `exceptEmail`. */
-async function audience(meeting, exceptEmail) {
+/** People to notify about a meeting: its invitees (or the whole team), minus `exceptEmail`. */
+async function invitees(meeting, exceptEmail) {
   const everyone = await people();
   const invited = meeting.attendees && meeting.attendees.length ? everyone.filter((p) => meeting.attendees.includes(p.email)) : everyone;
-  return invited.filter((p) => p.email !== lower(exceptEmail)).map((p) => p.id);
+  return invited.filter((p) => p.email !== lower(exceptEmail));
 }
+const audience = async (meeting, exceptEmail) => (await invitees(meeting, exceptEmail)).map((p) => p.id);
 
 const canSee = (meeting, staff) =>
   staff.isAdmin || !meeting.attendees || !meeting.attendees.length || meeting.attendees.includes(lower(staff.email)) || lower(meeting.createdBy && meeting.createdBy.email) === lower(staff.email);
 const canEdit = (meeting, staff) => staff.isAdmin || (meeting.createdBy && lower(meeting.createdBy.email) === lower(staff.email));
 
-function notify(meeting, exceptEmail, title) {
+/** Push + one email to everyone invited (except whoever made the change). */
+function notify(meeting, by, title, kind) {
   const start = startsAtOf(meeting);
   const when = start ? whenLabel(start, tzOf(meeting)) : `${meeting.date} ${meeting.time}`;
-  audience(meeting, exceptEmail)
-    .then((ids) => pushToUsers(ids, { title, body: `${meeting.title} · ${when}`, url: '/admin/team-meetings', tag: `team-meeting-${meeting._id}` }))
+  invitees(meeting)
+    .then((all) => {
+      const list = all.filter((p) => p.email !== lower(by && by.email));
+      pushToUsers(list.map((p) => p.id), { title, body: `${meeting.title} · ${when}`, url: '/admin/team-meetings', tag: `team-meeting-${meeting._id}` }).catch(() => {});
+      return emailTeamMeeting(meeting, kind, { people: list, who: all.map((p) => p.name), by: by && by.name });
+    })
     .catch(() => {});
 }
 
@@ -81,7 +88,7 @@ router.post('/', authMiddleware, requireStaff, async (req, res) => {
     link: clean(req.body.link, 500),
     createdBy: { name: me && me.name, email: lower(me && me.email) },
   });
-  notify(meeting, me && me.email, `New team meeting from ${(me && me.name) || 'the team'}`);
+  notify(meeting, me, `New team meeting from ${(me && me.name) || 'the team'}`, 'invite');
   res.status(201).json({ success: true, meeting });
 });
 
@@ -113,7 +120,7 @@ router.put('/:id', authMiddleware, requireStaff, async (req, res) => {
   const moved = startsAtOf(meeting)?.getTime() !== before;
   if (moved) meeting.reminderPushAt = undefined;
   await meeting.save();
-  if (moved) notify(meeting, req.staff.email, 'Team meeting moved');
+  if (moved) notify(meeting, await User.findById(req.user.id).select('name email'), 'Team meeting moved', 'moved');
   res.json({ success: true, meeting });
 });
 
@@ -124,7 +131,7 @@ router.delete('/:id', authMiddleware, requireStaff, async (req, res) => {
   if (!meeting || !canSee(meeting, req.staff)) return fail(res, 404, 'Meeting not found.');
   if (!canEdit(meeting, req.staff)) return fail(res, 403, 'Only the person who scheduled it (or an admin) can cancel it.');
   await meeting.deleteOne();
-  if ((endsAtOf(meeting)?.getTime() || 0) > Date.now()) notify(meeting, req.staff.email, 'Team meeting cancelled');
+  if ((endsAtOf(meeting)?.getTime() || 0) > Date.now()) notify(meeting, await User.findById(req.user.id).select('name email'), 'Team meeting cancelled', 'cancelled');
   res.json({ success: true });
 });
 
