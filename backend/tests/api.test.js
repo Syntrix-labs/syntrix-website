@@ -1201,3 +1201,95 @@ test("team meetings email everyone invited (invite, new time, cancelled) with a 
   assert.match(sent[2].subject, /Cancelled: Launch review/);
   assert.match(sent[2].attachments[0].content.toString(), /METHOD:CANCEL[\s\S]*STATUS:CANCELLED/);
 });
+
+// ---------- Google Calendar → automatic Google Meet links ----------
+test("connecting Google Calendar makes Meet links for client and team meetings", async () => {
+  const gcal = require("../utils/googleCalendar");
+  const Integration = require("../models/Integration");
+  process.env.GOOGLE_CLIENT_ID = "test-client";
+  process.env.GOOGLE_CLIENT_SECRET = "test-secret";
+  const calls = [];
+  let refreshFails = false;
+  const reply = (status, body) => ({ ok: status < 300, status, json: async () => body });
+  gcal.http.fetch = async (url, opts = {}) => {
+    const body = opts.body instanceof URLSearchParams ? Object.fromEntries(opts.body) : opts.body ? JSON.parse(opts.body) : undefined;
+    calls.push({ url: String(url), method: opts.method || "GET", body });
+    if (url.includes("oauth2.googleapis.com/token")) {
+      if (body.grant_type === "authorization_code") return reply(200, { access_token: "at1", refresh_token: "rt-secret", expires_in: 3600, scope: "openid email https://www.googleapis.com/auth/calendar.events" });
+      return refreshFails ? reply(400, { error: "invalid_grant" }) : reply(200, { access_token: "at2", expires_in: 3600 });
+    }
+    if (url.includes("userinfo")) return reply(200, { email: "owner@gmail.com" });
+    if (url.includes("/events") && opts.method === "POST") return reply(200, { id: `evt${calls.length}`, hangoutLink: "https://meet.google.com/aaa-bbbb-ccc" });
+    if (url.includes("/events/")) return reply(opts.method === "DELETE" ? 204 : 200, {});
+    if (url.includes("revoke")) return reply(200, {});
+    return reply(404, {});
+  };
+
+  // only admins can start the connection; the URL asks for calendar access
+  assert.equal((await request(app).post("/api/meetings/google/connect").set("x-auth-token", teamToken)).status, 403);
+  const start = await request(app).post("/api/meetings/google/connect").set("x-auth-token", admin.token);
+  const authUrl = new URL(start.body.url);
+  assert.match(authUrl.searchParams.get("scope"), /calendar\.events/);
+  assert.match(authUrl.searchParams.get("redirect_uri"), /\/api\/auth\/oauth\/google\/callback$/);
+
+  // Google sends the admin back to the same callback used for sign-in
+  const cb = await request(app).get(`/api/auth/oauth/google/callback?code=abc&state=${encodeURIComponent(authUrl.searchParams.get("state"))}`);
+  assert.equal(cb.status, 302);
+  assert.match(cb.headers.location, /\/admin\/meetings\?google=connected$/);
+  const row = await Integration.findOne({ key: "google-calendar" });
+  assert.ok(row.secret && !row.secret.includes("rt-secret"), "refresh token stored encrypted");
+  const st = await request(app).get("/api/meetings/google/status").set("x-auth-token", admin.token);
+  assert.deepEqual([st.body.connected, st.body.email], [true, "owner@gmail.com"]);
+
+  // a forged state for a non-admin can't connect
+  const jwt = require("jsonwebtoken");
+  const forged = jwt.sign({ p: "google", purpose: "calendar", uid: client.id }, process.env.JWT_SECRET);
+  const bad = await request(app).get(`/api/auth/oauth/google/callback?code=abc&state=${forged}`);
+  assert.match(bad.headers.location, /google=error/);
+
+  // client meeting without a link → Meet link made, client + team invited as guests, in the chat message
+  const mk = await request(app).post("/api/meetings").set("x-auth-token", admin.token)
+    .send({ client: client.id, title: "Auto link call", date: "2031-12-10", time: "11:00", assignees: ["arun@syntrix.test"] });
+  assert.equal(mk.body.meeting.meetingLink, "https://meet.google.com/aaa-bbbb-ccc");
+  assert.ok(mk.body.meeting.googleEventId);
+  const created = calls.find((c) => c.method === "POST" && c.url.includes("/events"));
+  assert.match(created.url, /conferenceDataVersion=1/);
+  assert.match(created.url, /sendUpdates=none/);
+  assert.deepEqual(created.body.attendees.map((a) => a.email).sort(), ["arun@syntrix.test", client.email].sort());
+  assert.ok((await meetingMsgs()).some((m) => /Auto link call.*meet\.google\.com\/aaa-bbbb-ccc/.test(m)));
+
+  // moving / cancelling keeps the calendar event in step
+  await request(app).put(`/api/meetings/${mk.body.meeting._id}`).set("x-auth-token", admin.token).send({ time: "12:00" });
+  await waitFor(() => calls.some((c) => c.method === "PATCH"));
+  assert.ok(calls.some((c) => c.method === "PATCH" && c.body.start.dateTime === "2031-12-10T06:30:00.000Z"));
+  await request(app).put(`/api/meetings/${mk.body.meeting._id}`).set("x-auth-token", admin.token).send({ status: "Cancelled" });
+  await waitFor(() => calls.some((c) => c.method === "DELETE"));
+
+  // confirming a client's request makes the link too; a meeting with a link is left alone
+  const req = await request(app).post("/api/meetings/book").set("x-auth-token", client.token).send({ title: "Need a call", date: "2031-12-11", time: "15:00" });
+  assert.ok(!req.body.meeting.meetingLink);
+  const conf = await request(app).put(`/api/meetings/${req.body.meeting._id}`).set("x-auth-token", admin.token).send({ status: "Confirmed" });
+  assert.equal(conf.body.meeting.meetingLink, "https://meet.google.com/aaa-bbbb-ccc");
+  const posts = calls.filter((c) => c.method === "POST" && c.url.includes("/events")).length;
+  await request(app).post("/api/meetings").set("x-auth-token", admin.token).send({ client: client.id, title: "Own link", date: "2031-12-12", time: "10:00", meetingLink: "https://zoom.us/j/1" });
+  assert.equal(calls.filter((c) => c.method === "POST" && c.url.includes("/events")).length, posts, "no Meet link when one was given");
+
+  // team meetings too
+  const team = await request(app).post("/api/team-meetings").set("x-auth-token", admin.token)
+    .send({ title: "Auto team sync", date: "2031-12-13", time: "10:00", attendees: ["riya@syntrix.test"] });
+  assert.equal(team.body.meeting.link, "https://meet.google.com/aaa-bbbb-ccc");
+  await request(app).delete(`/api/team-meetings/${team.body.meeting._id}`).set("x-auth-token", admin.token);
+
+  // revoked access shows up as an error to reconnect; nothing breaks
+  refreshFails = true;
+  gcal._reset();
+  const noLink = await request(app).post("/api/meetings").set("x-auth-token", admin.token).send({ client: client.id, title: "After revoke", date: "2031-12-14", time: "10:00" });
+  assert.equal(noLink.status, 201);
+  assert.ok(!noLink.body.meeting.meetingLink);
+  assert.match((await request(app).get("/api/meetings/google/status").set("x-auth-token", admin.token)).body.error, /reconnect/);
+
+  await request(app).delete("/api/meetings/google").set("x-auth-token", admin.token);
+  assert.equal((await request(app).get("/api/meetings/google/status").set("x-auth-token", admin.token)).body.connected, false);
+  delete process.env.GOOGLE_CLIENT_ID;
+  delete process.env.GOOGLE_CLIENT_SECRET;
+});

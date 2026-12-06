@@ -8,6 +8,7 @@ const requireStaff = require('../middleware/staffMiddleware');
 const { adminEmails } = require('../utils/adminAccess');
 const { pushToUsers } = require('../utils/chatNotifier');
 const { emailTeamMeeting } = require('../utils/teamMeetingEmail');
+const googleCalendar = require('../utils/googleCalendar');
 const { DURATIONS, validTimezone, zonedToUtc, startsAtOf, endsAtOf, whenLabel, tzOf } = require('../utils/meetingTime');
 
 const GRACE_MS = 5 * 60 * 1000;
@@ -43,6 +44,23 @@ const audience = async (meeting, exceptEmail) => (await invitees(meeting, except
 const canSee = (meeting, staff) =>
   staff.isAdmin || !meeting.attendees || !meeting.attendees.length || meeting.attendees.includes(lower(staff.email)) || lower(meeting.createdBy && meeting.createdBy.email) === lower(staff.email);
 const canEdit = (meeting, staff) => staff.isAdmin || (meeting.createdBy && lower(meeting.createdBy.email) === lower(staff.email));
+
+/** Give a team meeting a Google Meet link with everyone invited as guests. */
+async function addMeetLink(meeting) {
+  if (/^https?:\/\//i.test(meeting.link || '')) return false;
+  const guests = (await invitees(meeting)).map((p) => p.email);
+  const made = await googleCalendar.createMeet({
+    title: `${meeting.title} (Syntrix team)`,
+    start: startsAtOf(meeting),
+    end: endsAtOf(meeting),
+    description: meeting.agenda,
+    attendees: [...guests, meeting.createdBy && meeting.createdBy.email],
+  });
+  if (!made) return false;
+  meeting.link = made.link;
+  meeting.googleEventId = made.eventId;
+  return true;
+}
 
 /** Push + one email to everyone invited (except whoever made the change). */
 function notify(meeting, by, title, kind) {
@@ -88,6 +106,7 @@ router.post('/', authMiddleware, requireStaff, async (req, res) => {
     link: clean(req.body.link, 500),
     createdBy: { name: me && me.name, email: lower(me && me.email) },
   });
+  if (await addMeetLink(meeting)) await meeting.save();
   notify(meeting, me, `New team meeting from ${(me && me.name) || 'the team'}`, 'invite');
   res.status(201).json({ success: true, meeting });
 });
@@ -120,7 +139,26 @@ router.put('/:id', authMiddleware, requireStaff, async (req, res) => {
   const moved = startsAtOf(meeting)?.getTime() !== before;
   if (moved) meeting.reminderPushAt = undefined;
   await meeting.save();
+  if (meeting.googleEventId && (moved || Array.isArray(body.attendees))) {
+    invitees(meeting)
+      .then((list) => googleCalendar.moveEvent(meeting.googleEventId, { start: startsAtOf(meeting), end: endsAtOf(meeting), attendees: [...list.map((p) => p.email), meeting.createdBy && meeting.createdBy.email] }))
+      .catch(() => {});
+  }
   if (moved) notify(meeting, await User.findById(req.user.id).select('name email'), 'Team meeting moved', 'moved');
+  res.json({ success: true, meeting });
+});
+
+// Make a Google Meet link for a meeting without one (organiser or admin).
+router.post('/:id/meet-link', authMiddleware, requireStaff, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return fail(res, 404, 'Meeting not found.');
+  const meeting = await TeamMeeting.findById(req.params.id);
+  if (!meeting || !canSee(meeting, req.staff)) return fail(res, 404, 'Meeting not found.');
+  if (!canEdit(meeting, req.staff)) return fail(res, 403, 'Only the person who scheduled it (or an admin) can change it.');
+  if (!(await addMeetLink(meeting))) {
+    if (/^https?:\/\//i.test(meeting.link || '')) return res.json({ success: true, meeting });
+    return fail(res, 503, (await googleCalendar.status()).connected ? "Google couldn't make a Meet link right now — try again." : 'Ask an admin to connect Google Calendar first.');
+  }
+  await meeting.save();
   res.json({ success: true, meeting });
 });
 
@@ -131,6 +169,7 @@ router.delete('/:id', authMiddleware, requireStaff, async (req, res) => {
   if (!meeting || !canSee(meeting, req.staff)) return fail(res, 404, 'Meeting not found.');
   if (!canEdit(meeting, req.staff)) return fail(res, 403, 'Only the person who scheduled it (or an admin) can cancel it.');
   await meeting.deleteOne();
+  if (meeting.googleEventId) googleCalendar.deleteEvent(meeting.googleEventId);
   if ((endsAtOf(meeting)?.getTime() || 0) > Date.now()) notify(meeting, await User.findById(req.user.id).select('name email'), 'Team meeting cancelled', 'cancelled');
   res.json({ success: true });
 });

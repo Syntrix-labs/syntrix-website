@@ -388,11 +388,27 @@ router.get('/oauth/:provider/callback', async (req, res) => {
     const code = req.query.code;
     const state = req.query.state;
     if (!code || !state) return fail('missing_code');
+    let decoded;
     try {
-      const decoded = jwt.verify(String(state), process.env.JWT_SECRET);
+      decoded = jwt.verify(String(state), process.env.JWT_SECRET);
       if (decoded.p !== provider) return fail('bad_state');
     } catch (_) {
       return fail('bad_state');
+    }
+
+    // An admin connecting Google Calendar (for Meet links) uses this same
+    // redirect URI; `state` says so. Not a sign-in.
+    if (provider === 'google' && decoded.purpose === 'calendar') {
+      const googleCalendar = require('../utils/googleCalendar');
+      try {
+        const admin = await User.findById(decoded.uid).select('email');
+        if (!admin || !isAdminEmail(admin.email)) return res.redirect(`${base}/admin/meetings?google=error`);
+        await googleCalendar.finishConnect({ code, connectedBy: admin.email });
+        return res.redirect(`${base}/admin/meetings?google=connected`);
+      } catch (error) {
+        console.error('Google Calendar connect failed:', error.message);
+        return res.redirect(`${base}/admin/meetings?google=error`);
+      }
     }
 
     // Exchange the authorization code for an access token.

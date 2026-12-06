@@ -10,7 +10,8 @@ const requireAdmin = require('../middleware/adminMiddleware');
 const { isAdminEmail } = require('../utils/adminAccess');
 const { canSeeClient, visibleClientIds } = require('../utils/teamScope');
 const { announceMessage } = require('../utils/chatNotifier');
-const { DURATIONS, DEFAULT_DURATION, validTimezone, zonedToUtc, phaseOf, startsAtOf, whenLabel, tzOf } = require('../utils/meetingTime');
+const { DURATIONS, DEFAULT_DURATION, validTimezone, zonedToUtc, phaseOf, startsAtOf, endsAtOf, whenLabel, tzOf } = require('../utils/meetingTime');
+const googleCalendar = require('../utils/googleCalendar');
 const {
   announceMeeting,
   announceLink,
@@ -33,6 +34,36 @@ const normalizeAssignees = (value) =>
 const clean = (s, max = 500) => (typeof s === 'string' ? s.trim().slice(0, max) : undefined);
 const bySoonest = (a, b) => (startsAtOf(a)?.getTime() || 0) - (startsAtOf(b)?.getTime() || 0);
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
+const hasLink = (m) => /^https?:\/\//i.test(m.meetingLink || '');
+
+/** Give a Google Meet meeting a real Meet link (when Google Calendar is connected). */
+async function addMeetLink(meeting, client) {
+  if (hasLink(meeting) || (meeting.meetingPlatform || 'Google Meet') !== 'Google Meet') return false;
+  const made = await googleCalendar.createMeet({
+    title: `${meeting.title} — ${(client && client.name) || 'Client'} × Syntrix Labs`,
+    start: startsAtOf(meeting),
+    end: endsAtOf(meeting),
+    description: [meeting.notes, 'Booked through syntrixlabs.in'].filter(Boolean).join('\n\n'),
+    attendees: [client && client.email, ...(meeting.assignees || [])],
+  });
+  if (!made) return false;
+  meeting.meetingLink = made.link;
+  meeting.googleEventId = made.eventId;
+  return true;
+}
+
+// ---- Google Calendar connection (auto Meet links) ----
+router.get('/google/status', authMiddleware, requireStaff, async (req, res) => {
+  res.json(await googleCalendar.status());
+});
+router.post('/google/connect', authMiddleware, requireAdmin, async (req, res) => {
+  if (!googleCalendar.configured()) return fail(res, 400, 'Google sign-in keys are not set on the server.');
+  res.json({ url: googleCalendar.connectUrl(req.user.id) });
+});
+router.delete('/google', authMiddleware, requireAdmin, async (req, res) => {
+  await googleCalendar.disconnect();
+  res.json({ success: true });
+});
 
 /** Checks date/time/timezone/duration; returns an error message or null. */
 function checkTime({ date, time, timezone, duration }, { mustBeFuture = true } = {}) {
@@ -110,6 +141,7 @@ router.post('/', authMiddleware, requireStaff, async (req, res) => {
     notes: clean(req.body.notes, 1000),
     assignees: normalizeAssignees(req.body.assignees) || [],
   });
+  if (await addMeetLink(meeting, client)) await meeting.save();
 
   const scheduler = await User.findById(req.user.id).select('name email');
   let emailed = false;
@@ -181,7 +213,21 @@ router.put('/:id', authMiddleware, requireAdmin, async (req, res) => {
   const after = { start: startsAtOf(meeting)?.getTime(), duration: meeting.duration };
   const moved = after.start !== before.start || after.duration !== before.duration;
   if (moved) meeting.reminders = {};
+  // Confirming a request: make the Meet link now, so it's in the confirmation.
+  if (meeting.status === 'Confirmed' && before.status !== 'Confirmed') await addMeetLink(meeting, meeting.client);
   await meeting.save();
+
+  // Keep the Google Calendar event in step (best effort, never blocks).
+  if (meeting.googleEventId) {
+    if (meeting.status === 'Cancelled' && before.status !== 'Cancelled') googleCalendar.deleteEvent(meeting.googleEventId);
+    else if (moved || body.assignees !== undefined) {
+      googleCalendar.moveEvent(meeting.googleEventId, {
+        start: startsAtOf(meeting),
+        end: endsAtOf(meeting),
+        attendees: [meeting.client && meeting.client.email, ...(meeting.assignees || [])],
+      });
+    }
+  }
 
   // Tell the client what changed (never blocks the response).
   const io = req.app.get('io');
@@ -205,6 +251,24 @@ router.put('/:id', authMiddleware, requireAdmin, async (req, res) => {
   res.json({ success: true, meeting });
 });
 
+// Admin: make a Google Meet link for a meeting that doesn't have one; the client gets it in Chat.
+router.post('/:id/meet-link', authMiddleware, requireAdmin, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return fail(res, 404, 'Meeting not found.');
+  const meeting = await Meeting.findById(req.params.id).populate('client', 'name email');
+  if (!meeting) return fail(res, 404, 'Meeting not found.');
+  if (hasLink(meeting)) return res.json({ success: true, meeting });
+  meeting.meetingPlatform = 'Google Meet';
+  if (!(await addMeetLink(meeting, meeting.client))) {
+    return fail(res, 503, (await googleCalendar.status()).connected ? "Google couldn't make a Meet link right now — try again." : 'Connect Google Calendar first.');
+  }
+  await meeting.save();
+  if (meeting.status === 'Confirmed') {
+    const scheduler = await User.findById(req.user.id).select('name email');
+    announceLink({ io: req.app.get('io'), meeting, scheduler }).catch(() => {});
+  }
+  res.json({ success: true, meeting });
+});
+
 // The client cancels their own request or upcoming meeting; the team hears
 // about it through a chat message from the client.
 router.post('/:id/cancel', authMiddleware, async (req, res) => {
@@ -221,6 +285,7 @@ router.post('/:id/cancel', authMiddleware, async (req, res) => {
   meeting.cancelledBy = 'client';
   meeting.cancelReason = clean(req.body && req.body.reason, 500);
   await meeting.save();
+  if (meeting.googleEventId) googleCalendar.deleteEvent(meeting.googleEventId);
 
   const me = await User.findById(req.user.id).select('name email');
   const start = startsAtOf(meeting);

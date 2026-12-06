@@ -104,6 +104,7 @@ export default function TeamMeetingsPage() {
   const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null);
   const [saving, setSaving] = useState(false);
   const [showAllPast, setShowAllPast] = useState(false);
+  const [autoMeet, setAutoMeet] = useState(false);
   const now = useNow(30000);
   const zone = useMemo(() => viewerZone(), []);
 
@@ -112,6 +113,7 @@ export default function TeamMeetingsPage() {
     Promise.all([
       load(),
       apiGet<Person[]>("/api/team-meetings/people", []).then(setPeople),
+      apiGet<{ connected?: boolean; error?: string | null }>("/api/meetings/google/status", {}).then((g) => setAutoMeet(Boolean(g.connected && !g.error))),
       apiGet<{ email?: string; isAdmin?: boolean }>("/api/auth/me", {}).then((u) => setMe({ email: (u.email || "").toLowerCase(), isAdmin: Boolean(u.isAdmin) })),
     ]).finally(() => setLoading(false));
   }, []);
@@ -136,6 +138,11 @@ export default function TeamMeetingsPage() {
     const { ok, data } = await send(`/api/team-meetings/${t._id}`, "PUT", body);
     if (ok) setMeetings((prev) => prev.map((x) => (x._id === t._id ? data.meeting : x)));
     return ok ? null : data.message || "Couldn't save — please try again.";
+  };
+  const makeMeet = async (t: TeamMeeting) => {
+    const { ok, data } = await send(`/api/team-meetings/${t._id}/meet-link`, "POST", {});
+    if (ok) setMeetings((prev) => prev.map((x) => (x._id === t._id ? data.meeting : x)));
+    return ok ? null : data.message || "Couldn't make a Meet link — please try again.";
   };
   const remove = async (t: TeamMeeting) => {
     const { ok, data } = await send(`/api/team-meetings/${t._id}`, "DELETE");
@@ -169,6 +176,7 @@ export default function TeamMeetingsPage() {
       who={r.t.attendees?.length ? r.t.attendees.map(nameOf).join(", ") : "Whole team"}
       onUpdate={update}
       onRemove={remove}
+      onMakeMeet={autoMeet ? makeMeet : undefined}
     />
   );
 
@@ -212,7 +220,7 @@ export default function TeamMeetingsPage() {
                 <span className="mb-1.5 block px-1 text-[11px] uppercase tracking-wider text-emerald-100/45">Length</span>
                 <DurationChips value={form.duration} onChange={(d) => setForm({ ...form, duration: d })} />
               </div>
-              <input value={form.link} onChange={(e) => setForm({ ...form, link: e.target.value })} placeholder="Meeting link — Google Meet / Zoom (optional)" className={`${field} md:col-span-2`} aria-label="Meeting link" />
+              <input value={form.link} onChange={(e) => setForm({ ...form, link: e.target.value })} placeholder={autoMeet ? "Leave empty — a Google Meet link is made for you" : "Meeting link — Google Meet / Zoom (optional)"} className={`${field} md:col-span-2`} aria-label="Meeting link" />
               <textarea value={form.agenda} onChange={(e) => setForm({ ...form, agenda: e.target.value })} placeholder="Agenda (optional)" rows={2} className={`${field} md:col-span-2`} />
               <div className="md:col-span-2">
                 <span className="mb-1.5 block px-1 text-[11px] uppercase tracking-wider text-emerald-100/45">Who&apos;s invited</span>
@@ -295,6 +303,7 @@ function TeamMeetingCard({
   who,
   onUpdate,
   onRemove,
+  onMakeMeet,
 }: {
   t: TeamMeeting;
   m: Meeting;
@@ -304,6 +313,7 @@ function TeamMeetingCard({
   who: string;
   onUpdate: (t: TeamMeeting, body: Record<string, unknown>) => Promise<string | null>;
   onRemove: (t: TeamMeeting) => Promise<string | null>;
+  onMakeMeet?: (t: TeamMeeting) => Promise<string | null>;
 }) {
   const start = startOf(m);
   const [panel, setPanel] = useState<"" | "time" | "link" | "cancel">("");
@@ -357,6 +367,11 @@ function TeamMeetingCard({
           <AddToCalendar meeting={m} withWhom="Syntrix team" />
           {canEdit && (
             <>
+              {onMakeMeet && !t.link && (
+                <button disabled={busy} onClick={() => run(() => onMakeMeet(t))} className={primary}>
+                  <i className="ti ti-brand-google-filled" aria-hidden /> {busy ? "Creating…" : "Create Meet link"}
+                </button>
+              )}
               <button onClick={() => setPanel(panel === "link" ? "" : "link")} className={ghost}>
                 <i className="ti ti-link" aria-hidden /> {t.link ? "Change link" : "Add link"}
               </button>

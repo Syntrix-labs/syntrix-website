@@ -32,6 +32,7 @@ import { AddToCalendar, DateTile, JoinButton, PhaseBadge, SectionLabel } from "@
 
 type TeamMember = { _id: string; name: string; email?: string; role?: string; isAdmin?: boolean };
 type Client = { _id: string; name?: string; email?: string };
+type GoogleStatus = { configured: boolean; connected: boolean; email?: string; error?: string | null };
 
 const field =
   "w-full rounded-2xl border border-emerald-200/15 bg-emerald-950/50 px-4 py-3 text-sm text-emerald-50/85 outline-none transition placeholder:text-emerald-50/30 focus:border-emerald-400/60";
@@ -102,6 +103,8 @@ export default function AdminMeetingsPage() {
   const [formMsg, setFormMsg] = useState<{ text: string; error?: boolean } | null>(null);
   const [saving, setSaving] = useState(false);
   const [showAllPast, setShowAllPast] = useState(false);
+  const [google, setGoogle] = useState<GoogleStatus | null>(null);
+  const [googleBusy, setGoogleBusy] = useState(false);
   const now = useNow(30000);
   const zone = useMemo(() => viewerZone(), []);
 
@@ -121,12 +124,24 @@ export default function AdminMeetingsPage() {
         apiGet<Meeting[]>("/api/meetings/admin/all", []).then((m) => !cancelled && setMeetings(m)),
         apiGet<TeamMember[]>("/api/team", []).then((t) => !cancelled && setTeam(t.filter((x) => x.email && !x.isAdmin))),
         apiGet<Client[]>("/api/admin/clients", []).then((c) => !cancelled && setClients(c)),
+        apiGet<GoogleStatus | null>("/api/meetings/google/status", null).then((g) => !cancelled && setGoogle(g)),
       ]);
       // Opened from a client's "Schedule meeting" button: /admin/meetings?schedule=<clientId>
-      const preset = new URLSearchParams(window.location.search).get("schedule");
+      const params = new URLSearchParams(window.location.search);
+      const preset = params.get("schedule");
       if (preset && !cancelled) {
         setForm((f) => ({ ...f, client: preset }));
         setShowForm(true);
+      }
+      // Back from Google's consent screen.
+      const g = params.get("google");
+      if (g && !cancelled) {
+        setFormMsg(
+          g === "connected"
+            ? { text: "Google Calendar connected — new meetings now get a Google Meet link automatically." }
+            : { text: "Google Calendar wasn't connected. Please try again (and tick the Calendar permission).", error: true }
+        );
+        window.history.replaceState(null, "", "/admin/meetings");
       }
     })().finally(() => !cancelled && setLoading(false));
     return () => {
@@ -141,6 +156,28 @@ export default function AdminMeetingsPage() {
     if (ok) replace(data.meeting);
     return ok ? null : data.message || "Couldn't save — please try again.";
   };
+
+  const connectGoogle = async () => {
+    setGoogleBusy(true);
+    const { ok, data } = await send("/api/meetings/google/connect", "POST", {});
+    if (ok && data.url) window.location.href = data.url;
+    else {
+      setGoogleBusy(false);
+      setFormMsg({ text: data.message || "Couldn't start the Google connection.", error: true });
+    }
+  };
+  const disconnectGoogle = async () => {
+    setGoogleBusy(true);
+    await send("/api/meetings/google", "DELETE", {});
+    setGoogle((g) => (g ? { ...g, connected: false, email: undefined, error: null } : g));
+    setGoogleBusy(false);
+  };
+  const makeMeet = async (m: Meeting) => {
+    const { ok, data } = await send(`/api/meetings/${m._id}/meet-link`, "POST", {});
+    if (ok) replace(data.meeting);
+    return ok ? null : data.message || "Couldn't make a Meet link — please try again.";
+  };
+  const autoMeet = Boolean(google?.connected && !google.error);
 
   const schedule = async () => {
     if (!form.client || !form.date || !form.time) return setFormMsg({ text: "Choose a client, a date and a time.", error: true });
@@ -219,7 +256,9 @@ export default function AdminMeetingsPage() {
   }
 
   // -------- Admin --------
-  const card = (x: { m: Meeting; phase: Phase }) => <MeetingCard key={x.m._id} meeting={x.m} phase={x.phase} now={now} team={team} onUpdate={update} />;
+  const card = (x: { m: Meeting; phase: Phase }) => (
+    <MeetingCard key={x.m._id} meeting={x.m} phase={x.phase} now={now} team={team} onUpdate={update} onMakeMeet={autoMeet ? makeMeet : undefined} />
+  );
 
   return (
     <DashboardShell type="admin">
@@ -247,6 +286,38 @@ export default function AdminMeetingsPage() {
             </div>
           ))}
         </div>
+
+        {/* ---------- Google Meet connection ---------- */}
+        {google?.configured && (
+          <div
+            className={`mb-4 flex flex-wrap items-center gap-3 rounded-2xl border px-4 py-3 ${
+              google.error ? "border-amber-300/30 bg-amber-400/[0.07]" : autoMeet ? "border-emerald-300/20 bg-emerald-500/[0.06]" : "border-emerald-200/12 bg-emerald-950/35"
+            }`}
+          >
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/90 text-lg text-[#1a73e8]">
+              <i className="ti ti-brand-google-filled" aria-hidden />
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="text-sm text-white">{autoMeet ? "Google Meet links are made automatically" : "Automatic Google Meet links"}</p>
+              <p className="text-xs leading-snug text-emerald-50/50">
+                {google.error
+                  ? google.error
+                  : autoMeet
+                  ? `Connected as ${google.email || "your Google account"} · meetings also appear in that Google Calendar`
+                  : "Connect your Google Calendar once — every new meeting then gets its own Meet link."}
+              </p>
+            </div>
+            {autoMeet ? (
+              <button onClick={disconnectGoogle} disabled={googleBusy} className={`${btn} py-2 text-xs text-emerald-50/50 hover:text-red-200`}>
+                Disconnect
+              </button>
+            ) : (
+              <button onClick={connectGoogle} disabled={googleBusy} className={`${primary} w-full justify-center sm:w-auto`}>
+                {googleBusy ? "Opening Google…" : google.error ? "Reconnect" : "Connect Google Calendar"}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* ---------- arrange a meeting ---------- */}
         <div className="mb-8 rounded-3xl border border-emerald-300/20 bg-gradient-to-br from-emerald-500/10 to-emerald-950/30 p-5 backdrop-blur-sm md:p-6">
@@ -297,7 +368,13 @@ export default function AdminMeetingsPage() {
               <input
                 value={form.meetingLink}
                 onChange={(e) => setForm({ ...form, meetingLink: e.target.value })}
-                placeholder={form.meetingPlatform === "Phone" ? "Phone number (optional)" : "Meeting link — Google Meet / Zoom (optional)"}
+                placeholder={
+                  form.meetingPlatform === "Phone"
+                    ? "Phone number (optional)"
+                    : autoMeet && form.meetingPlatform === "Google Meet"
+                    ? "Leave empty — a Google Meet link is made for you"
+                    : "Meeting link — Google Meet / Zoom (optional)"
+                }
                 className={field}
                 aria-label="Meeting link"
               />
@@ -371,7 +448,23 @@ export default function AdminMeetingsPage() {
 type UpdateFn = (m: Meeting, body: Record<string, unknown>) => Promise<string | null>;
 type Panel = "" | "time" | "link" | "team" | "cancel";
 
-function MeetingCard({ meeting, phase, now, team = [], onUpdate, readOnly }: { meeting: Meeting; phase: Phase; now: number; team?: TeamMember[]; onUpdate?: UpdateFn; readOnly?: boolean }) {
+function MeetingCard({
+  meeting,
+  phase,
+  now,
+  team = [],
+  onUpdate,
+  onMakeMeet,
+  readOnly,
+}: {
+  meeting: Meeting;
+  phase: Phase;
+  now: number;
+  team?: TeamMember[];
+  onUpdate?: UpdateFn;
+  onMakeMeet?: (m: Meeting) => Promise<string | null>;
+  readOnly?: boolean;
+}) {
   const start = startOf(meeting);
   const other = theirTime(meeting);
   const [panel, setPanel] = useState<Panel>("");
@@ -484,6 +577,21 @@ function MeetingCard({ meeting, phase, now, team = [], onUpdate, readOnly }: { m
           )}
           {!readOnly && isActive(phase) && (
             <>
+              {onMakeMeet && !isLink(meeting.meetingLink) && meeting.meetingPlatform !== "Phone" && (
+                <button
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    setError("");
+                    const err = await onMakeMeet(meeting);
+                    setBusy(false);
+                    if (err) setError(err);
+                  }}
+                  className={primary}
+                >
+                  <i className="ti ti-brand-google-filled" aria-hidden /> {busy ? "Creating…" : "Create Meet link"}
+                </button>
+              )}
               <button onClick={() => setPanel(panel === "link" ? "" : "link")} className={ghost}>
                 <i className="ti ti-link" aria-hidden /> {isLink(meeting.meetingLink) ? "Change link" : "Add link"}
               </button>

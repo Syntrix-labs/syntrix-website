@@ -12,6 +12,8 @@ const teamMeetingSchema = new mongoose.Schema({
   // Emails of who's invited. Empty = the whole team.
   attendees: [{ type: String }],
   link: { type: String },
+  // Google Calendar event that holds the auto-created Meet link.
+  googleEventId: String,
   createdBy: {
     name: String,
     email: String

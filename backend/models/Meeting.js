@@ -17,6 +17,8 @@ const meetingSchema = new mongoose.Schema({
   // Admins can always join; these are the additional staff who can see it.
   assignees: [{ type: String }],
   confirmedAt: Date,
+  // Google Calendar event that holds the auto-created Meet link.
+  googleEventId: String,
   cancelledBy: { type: String, enum: ['client', 'staff'] },
   cancelReason: String,
   // When the "starts soon" push / "starts in an hour" email went out (reset on reschedule).
