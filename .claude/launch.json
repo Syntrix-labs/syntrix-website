@@ -4,13 +4,13 @@
     {
       "name": "syntrix-backend",
       "runtimeExecutable": "env",
-      "runtimeArgs": ["PORT=5055", "CLIENT_URL=http://localhost:3100", "RESEND_API_KEY=", "EMAIL_USER=", "EMAIL_PASS=", "npm", "--prefix", "backend", "start"],
-      "port": 5055
+      "runtimeArgs": ["PORT=5057", "CLIENT_URL=http://localhost:3100", "RESEND_API_KEY=", "EMAIL_USER=", "EMAIL_PASS=", "npm", "--prefix", "backend", "start"],
+      "port": 5057
     },
     {
       "name": "syntrix-frontend",
       "runtimeExecutable": "env",
-      "runtimeArgs": ["BACKEND_URL=http://localhost:5055", "NEXT_PUBLIC_SOCKET_URL=http://localhost:5055", "npm", "--prefix", "frontend", "run", "dev", "--", "-p", "3100"],
+      "runtimeArgs": ["BACKEND_URL=http://localhost:5057", "NEXT_PUBLIC_SOCKET_URL=http://localhost:5057", "npm", "--prefix", "frontend", "run", "dev", "--", "-p", "3100"],
       "port": 3100
     }
   ]
