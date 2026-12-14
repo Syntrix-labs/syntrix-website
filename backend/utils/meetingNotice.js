@@ -223,7 +223,8 @@ async function runMeetingReminders({ now = new Date() } = {}) {
         pushToUsers([String(client._id)], { title: 'Your meeting is about to start', body, url: d.link || '/dashboard/meetings', tag: `meeting-${meeting._id}` }).catch(() => {});
       }
       const staff = await staffIds([...adminEmails(), ...(meeting.assignees || [])]);
-      pushToUsers(staff, { title: `Meeting with ${(client && client.name) || 'a client'} soon`, body, url: d.link || '/admin/meetings', tag: `meeting-${meeting._id}` }).catch(() => {});
+      const withWhom = (client && client.name) || (meeting.guests && meeting.guests[0]) || 'a client';
+      pushToUsers(staff, { title: `Meeting with ${withWhom} soon`, body, url: d.link || '/admin/meetings', tag: `meeting-${meeting._id}` }).catch(() => {});
       pushes += 1;
     }
 

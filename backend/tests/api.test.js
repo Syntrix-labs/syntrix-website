@@ -1359,3 +1359,56 @@ test("admin can add guests by email: they get invite / new time / cancelled emai
   await settle();
   assert.deepEqual(sent.map((m) => m.to), ["lawyer@firm.com"]);
 });
+
+test("admins can book a meeting with only guests (no client)", async () => {
+  const sent = [];
+  require("../utils/guestEmail").mailer.send = async (mail) => {
+    sent.push(mail);
+    return true;
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 150));
+  await settle();
+  sent.length = 0;
+  const Consultation = require("../models/Consultation");
+  const chatBefore = await Consultation.countDocuments();
+
+  const none = await request(app).post("/api/meetings").set("x-auth-token", admin.token).send({ title: "x", date: "2031-12-22", time: "10:00" });
+  assert.equal(none.status, 400);
+  assert.match(none.body.message, /client, or add at least one guest/);
+  assert.equal((await request(app).post("/api/meetings").set("x-auth-token", teamToken).send({ title: "x", date: "2031-12-22", time: "10:00", guests: ["a@b.co"] })).status, 403);
+
+  const mk = await request(app).post("/api/meetings").set("x-auth-token", admin.token)
+    .send({ title: "Partnership call", date: "2031-12-22", time: "15:00", guests: ["founder@partner.io"] });
+  assert.equal(mk.status, 201);
+  assert.equal(mk.body.meeting.client, null);
+  assert.equal(mk.body.meeting.status, "Confirmed");
+  const id = mk.body.meeting._id;
+  await settle();
+  assert.deepEqual(sent.map((m) => m.to), ["founder@partner.io"]);
+  assert.match(sent[0].html, /invited you to join <strong>Partnership call<\/strong>\./, "no 'with <client>'");
+  assert.equal(await Consultation.countDocuments(), chatBefore, "no client chat message");
+
+  const all = await request(app).get("/api/meetings/admin/all").set("x-auth-token", admin.token);
+  assert.ok(all.body.some((m) => m._id === id && m.client === null));
+
+  // adding the link later emails the guest; can't remove the last guest
+  sent.length = 0;
+  await request(app).put(`/api/meetings/${id}`).set("x-auth-token", admin.token).send({ meetingLink: "https://zoom.us/j/777" });
+  await settle();
+  assert.match(sent[0].subject, /^Joining link: Partnership call/);
+  assert.equal((await request(app).put(`/api/meetings/${id}`).set("x-auth-token", admin.token).send({ guests: [] })).status, 400);
+
+  // move + cancel still work without a client
+  sent.length = 0;
+  await request(app).put(`/api/meetings/${id}`).set("x-auth-token", admin.token).send({ time: "16:00" });
+  await request(app).put(`/api/meetings/${id}`).set("x-auth-token", admin.token).send({ status: "Cancelled" });
+  await settle();
+  assert.deepEqual(sent.map((m) => m.subject.split(":")[0]), ["New time", "Cancelled"]);
+
+  // reminders don't trip over a meeting with no client
+  const { runMeetingReminders } = require("../utils/meetingNotice");
+  const soon = new Date(Date.now() + 10 * 60000 + 330 * 60000);
+  await request(app).post("/api/meetings").set("x-auth-token", admin.token)
+    .send({ title: "Quick sync", date: soon.toISOString().slice(0, 10), time: soon.toISOString().slice(11, 16), guests: ["a@b.co"] });
+  assert.ok((await runMeetingReminders()).pushes >= 1);
+});

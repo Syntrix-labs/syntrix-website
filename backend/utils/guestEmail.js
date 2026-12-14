@@ -24,7 +24,7 @@ function googleCalendarLink(meeting, link) {
 }
 
 /**
- * kind: 'invite' | 'moved' | 'cancelled'
+ * kind: 'invite' | 'moved' | 'link' | 'cancelled'
  * to: guest email addresses; by: who (staff name); clientName: who the meeting is with.
  */
 async function emailGuests(meeting, kind, { to = [], by, clientName } = {}) {
@@ -47,6 +47,11 @@ async function emailGuests(meeting, kind, { to = [], by, clientName } = {}) {
       subject: `New time: ${meeting.title} — ${when}`,
       heading: 'This meeting has a new time',
       lead: `<strong>${title}</strong>${withWhom} has moved. Here are the new details.`,
+    },
+    link: {
+      subject: `Joining link: ${meeting.title} — ${when}`,
+      heading: "Here's the link to join",
+      lead: `The joining link for <strong>${title}</strong>${withWhom} is ready.`,
     },
     cancelled: {
       subject: `Cancelled: ${meeting.title} — ${when}`,

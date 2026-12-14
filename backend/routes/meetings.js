@@ -59,7 +59,7 @@ const hasLink = (m) => /^https?:\/\//i.test(m.meetingLink || '');
 async function addMeetLink(meeting, client) {
   if (hasLink(meeting) || (meeting.meetingPlatform || 'Google Meet') !== 'Google Meet') return false;
   const made = await googleCalendar.createMeet({
-    title: `${meeting.title} — ${(client && client.name) || 'Client'} × Syntrix Labs`,
+    title: client ? `${meeting.title} — ${client.name || 'Client'} × Syntrix Labs` : `${meeting.title} — Syntrix Labs`,
     start: startsAtOf(meeting),
     end: endsAtOf(meeting),
     description: [meeting.notes, 'Booked through syntrixlabs.in'].filter(Boolean).join('\n\n'),
@@ -133,26 +133,34 @@ router.post('/book', authMiddleware, async (req, res) => {
 
 // Staff arrange a meeting with a client; the client is told right away
 // (chat message + push, one email with an "Add to Google Calendar" link).
+// The client is optional: an admin can also book a meeting with just guests
+// (e.g. a partner or a prospect) — then at least one guest is required.
 router.post('/', authMiddleware, requireStaff, async (req, res) => {
-  const clientId = req.body.client;
-  if (!clientId || !mongoose.isValidObjectId(clientId)) return fail(res, 400, 'Choose a client for this meeting.');
-  const client = await User.findById(clientId).select('name email role');
-  if (!client || client.role === 'team' || isAdminEmail(client.email)) return fail(res, 404, 'Client not found.');
-  if (!(await canSeeClient(req.staff, clientId))) {
-    return fail(res, 403, "You can only arrange meetings with clients whose projects you're assigned to.");
+  const clientId = req.body.client || null;
+  let client = null;
+  if (clientId) {
+    if (!mongoose.isValidObjectId(clientId)) return fail(res, 400, 'Choose a client for this meeting.');
+    client = await User.findById(clientId).select('name email role');
+    if (!client || client.role === 'team' || isAdminEmail(client.email)) return fail(res, 404, 'Client not found.');
+    if (!(await canSeeClient(req.staff, clientId))) {
+      return fail(res, 403, "You can only arrange meetings with clients whose projects you're assigned to.");
+    }
+  } else if (!req.staff.isAdmin) {
+    return fail(res, 403, 'Only admins can book a meeting without a client.');
   }
   const timezone = req.body.timezone || 'Asia/Kolkata';
   const duration = req.body.duration === undefined ? DEFAULT_DURATION : Number(req.body.duration);
   const problem = checkTime({ date: req.body.date, time: req.body.time, timezone, duration });
   if (problem) return fail(res, 400, problem);
 
-  const guests = parseGuests(req.body.guests, [String(client.email || '').toLowerCase()]);
+  const guests = parseGuests(req.body.guests, [String((client && client.email) || '').toLowerCase()]);
   if (guests.bad) return fail(res, 400, guestProblem(guests.bad));
+  if (!client && !(guests.list || []).length) return fail(res, 400, 'Choose a client, or add at least one guest.');
 
   const meeting = await Meeting.create({
-    client: clientId,
+    client: client ? client._id : null,
     guests: guests.list || [],
-    title: clean(req.body.title, 120) || 'Client consultation',
+    title: clean(req.body.title, 120) || (client ? 'Client consultation' : 'Meeting'),
     date: req.body.date,
     time: req.body.time,
     timezone,
@@ -168,12 +176,14 @@ router.post('/', authMiddleware, requireStaff, async (req, res) => {
 
   const scheduler = await User.findById(req.user.id).select('name email');
   let emailed = false;
-  try {
-    ({ emailed } = await announceMeeting({ io: req.app.get('io'), meeting, client, scheduler, kind: 'scheduled' }));
-  } catch (error) {
-    console.error('Meeting notice failed:', error.message);
+  if (client) {
+    try {
+      ({ emailed } = await announceMeeting({ io: req.app.get('io'), meeting, client, scheduler, kind: 'scheduled' }));
+    } catch (error) {
+      console.error('Meeting notice failed:', error.message);
+    }
   }
-  emailGuests(meeting, 'invite', { to: meeting.guests, by: scheduler && scheduler.name, clientName: client.name }).catch(() => {});
+  emailGuests(meeting, 'invite', { to: meeting.guests, by: scheduler && scheduler.name, clientName: client && client.name }).catch(() => {});
   await meeting.populate('client', 'name email');
   res.status(201).json({ success: true, meeting, emailed });
 });
@@ -212,6 +222,7 @@ router.put('/:id', authMiddleware, requireAdmin, async (req, res) => {
   const guests = parseGuests(body.guests, [String((meeting.client && meeting.client.email) || '').toLowerCase()]);
   if (guests.bad) return fail(res, 400, guestProblem(guests.bad));
   if (guests.list) meeting.guests = guests.list;
+  if (!meeting.client && !(meeting.guests || []).length) return fail(res, 400, 'A meeting without a client needs at least one guest.');
 
   // Moving the meeting.
   const moving = ['date', 'time', 'timezone', 'duration'].some((f) => body[f] !== undefined);
@@ -293,6 +304,7 @@ router.put('/:id', authMiddleware, requireAdmin, async (req, res) => {
       return;
     }
     if (moved) await emailGuests(meeting, 'moved', { to: kept, by, clientName });
+    else if (meeting.meetingLink !== before.link && /^https?:\/\//i.test(meeting.meetingLink || '')) await emailGuests(meeting, 'link', { to: kept, by, clientName });
     await emailGuests(meeting, 'invite', { to: added, by, clientName });
     await emailGuests(meeting, 'cancelled', { to: removed, by, clientName });
   };
@@ -314,7 +326,8 @@ router.post('/:id/meet-link', authMiddleware, requireAdmin, async (req, res) => 
   await meeting.save();
   if (meeting.status === 'Confirmed') {
     const scheduler = await User.findById(req.user.id).select('name email');
-    announceLink({ io: req.app.get('io'), meeting, scheduler }).catch(() => {});
+    if (meeting.client) announceLink({ io: req.app.get('io'), meeting, scheduler }).catch(() => {});
+    emailGuests(meeting, 'link', { to: meeting.guests, by: scheduler && scheduler.name, clientName: meeting.client && meeting.client.name }).catch(() => {});
   }
   res.json({ success: true, meeting });
 });

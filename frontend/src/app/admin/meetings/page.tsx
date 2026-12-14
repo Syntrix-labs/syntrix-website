@@ -233,7 +233,8 @@ export default function AdminMeetingsPage() {
   const autoMeet = Boolean(google?.connected && !google.error);
 
   const schedule = async () => {
-    if (!form.client || !form.date || !form.time) return setFormMsg({ text: "Choose a client, a date and a time.", error: true });
+    if (!form.date || !form.time) return setFormMsg({ text: "Pick a date and a time.", error: true });
+    if (!form.client && !form.guests.length) return setFormMsg({ text: "Choose a client, or add at least one guest.", error: true });
     setSaving(true);
     setFormMsg(null);
     const { ok, data } = await send("/api/meetings", "POST", { ...form, timezone: zone, title: form.title.trim() || "Project discussion" });
@@ -243,7 +244,10 @@ export default function AdminMeetingsPage() {
     setMeetings((prev) => [data.meeting, ...prev]);
     setForm(emptyForm);
     setShowForm(false);
-    setFormMsg({ text: `Meeting booked. ${who} has been notified in Chat${data.emailed ? " and by email" : ""}.` });
+    const guestNote = form.guests.length ? ` ${form.guests.length === 1 ? "Your guest has" : `${form.guests.length} guests have`} been emailed an invite.` : "";
+    setFormMsg({
+      text: form.client ? `Meeting booked. ${who} has been notified in Chat${data.emailed ? " and by email" : ""}.${guestNote}` : `Meeting booked.${guestNote}`,
+    });
   };
 
   if (loading || role === null) {
@@ -377,7 +381,7 @@ export default function AdminMeetingsPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-xl font-light tracking-wide">Arrange a meeting</h2>
-              <p className="mt-0.5 text-sm text-emerald-50/50">The client gets it in Chat and by email, with an &quot;Add to calendar&quot; link.</p>
+              <p className="mt-0.5 text-sm text-emerald-50/50">With a client, a guest, or both — everyone gets an invite with an &quot;Add to calendar&quot; link.</p>
             </div>
             {!showForm && (
               <button onClick={() => { setShowForm(true); setFormMsg(null); }} className={primary}>
@@ -390,7 +394,7 @@ export default function AdminMeetingsPage() {
           {showForm && (
             <div className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-2">
               <select value={form.client} onChange={(e) => setForm({ ...form, client: e.target.value })} className={field} aria-label="Client">
-                <option value="">Choose a client…</option>
+                <option value="">No client — guests only</option>
                 {clients.map((c) => (
                   <option key={c._id} value={c._id}>
                     {c.name}
@@ -441,7 +445,9 @@ export default function AdminMeetingsPage() {
                 />
               </div>
               <div className="md:col-span-2">
-                <span className="mb-1.5 block px-1 text-[11px] uppercase tracking-wider text-emerald-100/45">Guests — anyone else, by email (optional)</span>
+                <span className="mb-1.5 block px-1 text-[11px] uppercase tracking-wider text-emerald-100/45">
+                  {form.client ? "Guests — anyone else, by email (optional)" : "Guests — who's joining, by email (add at least one)"}
+                </span>
                 <GuestInput value={form.guests} onChange={(guests) => setForm((f) => ({ ...f, guests }))} />
                 <p className="mt-1.5 px-1 text-[11px] text-emerald-50/40">Each guest gets an email invite with the link and a calendar file.</p>
               </div>
@@ -569,8 +575,16 @@ function MeetingCard({
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0">
               <p className="truncate text-sm font-medium text-emerald-300">
-                {meeting.client?.name || "Client"}
-                {meeting.client?.email ? <span className="font-normal text-emerald-50/40"> · {meeting.client.email}</span> : null}
+                {meeting.client ? (
+                  <>
+                    {meeting.client.name || "Client"}
+                    {meeting.client.email ? <span className="font-normal text-emerald-50/40"> · {meeting.client.email}</span> : null}
+                  </>
+                ) : (
+                  <>
+                    <i className="ti ti-user-plus" aria-hidden /> Guest meeting
+                  </>
+                )}
               </p>
               <h3 className="mt-0.5 text-lg font-light tracking-wide text-white md:text-xl">{meeting.title}</h3>
             </div>
