@@ -12,6 +12,7 @@ const { canSeeClient, visibleClientIds } = require('../utils/teamScope');
 const { announceMessage } = require('../utils/chatNotifier');
 const { DURATIONS, DEFAULT_DURATION, validTimezone, zonedToUtc, phaseOf, startsAtOf, endsAtOf, whenLabel, tzOf } = require('../utils/meetingTime');
 const googleCalendar = require('../utils/googleCalendar');
+const { emailGuests } = require('../utils/guestEmail');
 const {
   announceMeeting,
   announceLink,
@@ -31,6 +32,24 @@ const normalizeAssignees = (value) =>
     ? [...new Set(value.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean))]
     : undefined;
 
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** Guest emails: trimmed, lower-case, unique, max 20. Returns { list } or { bad } for the first invalid one. */
+function parseGuests(value, exclude = []) {
+  if (value === undefined) return { list: undefined };
+  if (!Array.isArray(value)) return { bad: String(value) };
+  const list = [];
+  for (const raw of value) {
+    const email = String(raw || '').trim().toLowerCase();
+    if (!email) continue;
+    if (!EMAIL.test(email)) return { bad: email };
+    if (!list.includes(email) && !exclude.includes(email)) list.push(email);
+  }
+  return { list: list.slice(0, 20) };
+}
+const guestProblem = (bad) => `"${bad}" doesn't look like an email address.`;
+/** Everyone who should be a guest on the Google Calendar event. */
+const calendarGuests = (meeting, client) => [client && client.email, ...(meeting.assignees || []), ...(meeting.guests || [])];
+
 const clean = (s, max = 500) => (typeof s === 'string' ? s.trim().slice(0, max) : undefined);
 const bySoonest = (a, b) => (startsAtOf(a)?.getTime() || 0) - (startsAtOf(b)?.getTime() || 0);
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
@@ -44,7 +63,7 @@ async function addMeetLink(meeting, client) {
     start: startsAtOf(meeting),
     end: endsAtOf(meeting),
     description: [meeting.notes, 'Booked through syntrixlabs.in'].filter(Boolean).join('\n\n'),
-    attendees: [client && client.email, ...(meeting.assignees || [])],
+    attendees: calendarGuests(meeting, client),
   });
   if (!made) return false;
   meeting.meetingLink = made.link;
@@ -127,8 +146,12 @@ router.post('/', authMiddleware, requireStaff, async (req, res) => {
   const problem = checkTime({ date: req.body.date, time: req.body.time, timezone, duration });
   if (problem) return fail(res, 400, problem);
 
+  const guests = parseGuests(req.body.guests, [String(client.email || '').toLowerCase()]);
+  if (guests.bad) return fail(res, 400, guestProblem(guests.bad));
+
   const meeting = await Meeting.create({
     client: clientId,
+    guests: guests.list || [],
     title: clean(req.body.title, 120) || 'Client consultation',
     date: req.body.date,
     time: req.body.time,
@@ -150,6 +173,7 @@ router.post('/', authMiddleware, requireStaff, async (req, res) => {
   } catch (error) {
     console.error('Meeting notice failed:', error.message);
   }
+  emailGuests(meeting, 'invite', { to: meeting.guests, by: scheduler && scheduler.name, clientName: client.name }).catch(() => {});
   await meeting.populate('client', 'name email');
   res.status(201).json({ success: true, meeting, emailed });
 });
@@ -184,6 +208,10 @@ router.put('/:id', authMiddleware, requireAdmin, async (req, res) => {
   }
   if (body.meetingPlatform !== undefined && PLATFORMS.includes(body.meetingPlatform)) meeting.meetingPlatform = body.meetingPlatform;
   if (body.assignees !== undefined) meeting.assignees = normalizeAssignees(body.assignees) || [];
+  const beforeGuests = [...(meeting.guests || [])];
+  const guests = parseGuests(body.guests, [String((meeting.client && meeting.client.email) || '').toLowerCase()]);
+  if (guests.bad) return fail(res, 400, guestProblem(guests.bad));
+  if (guests.list) meeting.guests = guests.list;
 
   // Moving the meeting.
   const moving = ['date', 'time', 'timezone', 'duration'].some((f) => body[f] !== undefined);
@@ -220,11 +248,11 @@ router.put('/:id', authMiddleware, requireAdmin, async (req, res) => {
   // Keep the Google Calendar event in step (best effort, never blocks).
   if (meeting.googleEventId) {
     if (meeting.status === 'Cancelled' && before.status !== 'Cancelled') googleCalendar.deleteEvent(meeting.googleEventId);
-    else if (moved || body.assignees !== undefined) {
+    else if (moved || body.assignees !== undefined || guests.list) {
       googleCalendar.moveEvent(meeting.googleEventId, {
         start: startsAtOf(meeting),
         end: endsAtOf(meeting),
-        attendees: [meeting.client && meeting.client.email, ...(meeting.assignees || [])],
+        attendees: calendarGuests(meeting, meeting.client),
       });
     }
   }
@@ -247,6 +275,28 @@ router.put('/:id', authMiddleware, requireAdmin, async (req, res) => {
     }
   };
   notify().catch((error) => console.error('Meeting update notice failed:', error.message));
+
+  // Guests: a confirmed meeting's guests hear about new invites, new times and cancellations.
+  const tellGuests = async () => {
+    const by = scheduler && scheduler.name;
+    const clientName = client && client.name;
+    const added = (meeting.guests || []).filter((g) => !beforeGuests.includes(g));
+    const removed = beforeGuests.filter((g) => !(meeting.guests || []).includes(g));
+    const kept = (meeting.guests || []).filter((g) => beforeGuests.includes(g));
+    if (meeting.status === 'Cancelled' && before.status === 'Confirmed') {
+      await emailGuests(meeting, 'cancelled', { to: beforeGuests, by, clientName });
+      return;
+    }
+    if (meeting.status !== 'Confirmed') return;
+    if (before.status !== 'Confirmed') {
+      await emailGuests(meeting, 'invite', { to: meeting.guests, by, clientName });
+      return;
+    }
+    if (moved) await emailGuests(meeting, 'moved', { to: kept, by, clientName });
+    await emailGuests(meeting, 'invite', { to: added, by, clientName });
+    await emailGuests(meeting, 'cancelled', { to: removed, by, clientName });
+  };
+  tellGuests().catch((error) => console.error('Guest emails failed:', error.message));
 
   res.json({ success: true, meeting });
 });
@@ -288,6 +338,7 @@ router.post('/:id/cancel', authMiddleware, async (req, res) => {
   if (meeting.googleEventId) googleCalendar.deleteEvent(meeting.googleEventId);
 
   const me = await User.findById(req.user.id).select('name email');
+  if (wasConfirmed) emailGuests(meeting, 'cancelled', { to: meeting.guests, clientName: me && me.name }).catch(() => {});
   const start = startsAtOf(meeting);
   const when = start ? whenLabel(start, tzOf(meeting)) : `${meeting.date} ${meeting.time}`;
   const message = await Consultation.create({

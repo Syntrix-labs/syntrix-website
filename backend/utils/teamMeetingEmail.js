@@ -13,37 +13,19 @@ const { startsAtOf, endsAtOf, durationOf, tzOf, whenLabel } = require('./meeting
 const mailer = { send: sendMail };
 
 const isUrl = (s) => /^https?:\/\//i.test(String(s || ''));
-const stamp = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-const icsText = (t) => String(t || '').replace(/\\/g, '\\\\').replace(/[,;]/g, (c) => `\\${c}`).replace(/\r?\n/g, '\\n');
+const { buildIcs: icsFile, stamp } = require('./ics');
 
-/** An .ics calendar file. Same UID for every version, so calendars update/remove the one event. */
-function buildIcs(meeting, { cancelled = false } = {}) {
-  const start = startsAtOf(meeting);
-  const end = endsAtOf(meeting);
-  if (!start || !end) return null;
-  const link = isUrl(meeting.link) ? meeting.link : '';
-  const lines = [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'PRODID:-//Syntrix Labs//Team meetings//EN',
-    `METHOD:${cancelled ? 'CANCEL' : 'PUBLISH'}`,
-    'BEGIN:VEVENT',
-    `UID:team-${meeting._id}@syntrixlabs.in`,
-    `SEQUENCE:${Math.floor(Date.now() / 1000)}`,
-    `DTSTAMP:${stamp(new Date())}`,
-    `DTSTART:${stamp(start)}`,
-    `DTEND:${stamp(end)}`,
-    `SUMMARY:${icsText(meeting.title)}`,
-    `DESCRIPTION:${icsText([link && `Join: ${link}`, meeting.agenda].filter(Boolean).join('\n'))}`,
-    `LOCATION:${icsText(link || 'Syntrix Labs')}`,
-    link ? `URL:${link}` : '',
-    `STATUS:${cancelled ? 'CANCELLED' : 'CONFIRMED'}`,
-    cancelled ? '' : 'BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nDESCRIPTION:Team meeting in 15 minutes\r\nEND:VALARM',
-    'END:VEVENT',
-    'END:VCALENDAR',
-  ];
-  return Buffer.from(lines.filter(Boolean).join('\r\n'));
-}
+/** .ics for a team meeting. */
+const buildIcs = (meeting, { cancelled = false } = {}) =>
+  icsFile({
+    uid: `team-${meeting._id}`,
+    title: meeting.title,
+    start: startsAtOf(meeting),
+    end: endsAtOf(meeting),
+    link: isUrl(meeting.link) ? meeting.link : '',
+    description: meeting.agenda,
+    cancelled,
+  });
 
 function googleCalendarLink(meeting) {
   const start = startsAtOf(meeting);

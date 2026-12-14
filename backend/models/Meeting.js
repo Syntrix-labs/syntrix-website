@@ -16,6 +16,9 @@ const meetingSchema = new mongoose.Schema({
   // Emails of team members the admin invited to join this client meeting.
   // Admins can always join; these are the additional staff who can see it.
   assignees: [{ type: String }],
+  // Anyone else (by email) the admin invited to join — they get their own
+  // invite email and are added to the Google Meet as guests.
+  guests: [{ type: String }],
   confirmedAt: Date,
   // Google Calendar event that holds the auto-created Meet link.
   googleEventId: String,

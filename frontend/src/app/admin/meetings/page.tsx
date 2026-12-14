@@ -39,7 +39,60 @@ const field =
 const btn = "inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm transition active:scale-[0.98] disabled:opacity-50";
 const ghost = `${btn} border border-emerald-200/15 text-emerald-50/80 hover:border-emerald-300/50 hover:text-white`;
 const primary = `${btn} bg-emerald-500/90 font-medium text-white hover:bg-emerald-400`;
-const emptyForm = { client: "", title: "Project discussion", date: "", time: "", duration: 30, meetingPlatform: "Google Meet", meetingLink: "", notes: "", assignees: [] as string[] };
+const emptyForm = { client: "", title: "Project discussion", date: "", time: "", duration: 30, meetingPlatform: "Google Meet", meetingLink: "", notes: "", assignees: [] as string[], guests: [] as string[] };
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Type an email, press Enter (or comma) → it becomes a chip. Paste several at once too. */
+function GuestInput({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
+  const [draft, setDraft] = useState("");
+  const [err, setErr] = useState("");
+  const add = () => {
+    const parts = draft.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+    if (!parts.length) return;
+    const bad = parts.find((p) => !EMAIL.test(p));
+    if (bad) return setErr(`"${bad}" isn't an email address.`);
+    onChange([...new Set([...value, ...parts])]);
+    setDraft("");
+    setErr("");
+  };
+  return (
+    <div>
+      <div className="flex gap-2">
+        <input
+          type="email"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === ",") {
+              e.preventDefault();
+              add();
+            }
+          }}
+          onBlur={() => draft.trim() && add()}
+          placeholder="name@company.com"
+          className={`${field} min-w-0 flex-1 py-2`}
+          aria-label="Guest email"
+        />
+        <button type="button" onClick={add} className={ghost}>
+          <i className="ti ti-plus" aria-hidden /> Add
+        </button>
+      </div>
+      {value.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-2">
+          {value.map((g) => (
+            <span key={g} className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300/30 bg-emerald-500/12 py-1 pl-3 pr-1.5 text-xs text-emerald-50">
+              {g}
+              <button type="button" onClick={() => onChange(value.filter((x) => x !== g))} aria-label={`Remove ${g}`} className="flex h-5 w-5 items-center justify-center rounded-full text-emerald-50/60 hover:bg-emerald-200/10 hover:text-white">
+                <i className="ti ti-x text-[11px]" aria-hidden />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {err && <p className="mt-1.5 text-xs text-red-300">{err}</p>}
+    </div>
+  );
+}
 
 async function send(path: string, method: string, body: unknown) {
   try {
@@ -387,6 +440,11 @@ export default function AdminMeetingsPage() {
                   onToggle={(email) => setForm((f) => ({ ...f, assignees: f.assignees.includes(email) ? f.assignees.filter((e) => e !== email) : [...f.assignees, email] }))}
                 />
               </div>
+              <div className="md:col-span-2">
+                <span className="mb-1.5 block px-1 text-[11px] uppercase tracking-wider text-emerald-100/45">Guests — anyone else, by email (optional)</span>
+                <GuestInput value={form.guests} onChange={(guests) => setForm((f) => ({ ...f, guests }))} />
+                <p className="mt-1.5 px-1 text-[11px] text-emerald-50/40">Each guest gets an email invite with the link and a calendar file.</p>
+              </div>
               <div className="flex gap-2 md:col-span-2">
                 <button onClick={schedule} disabled={saving} className={`${primary} flex-1 justify-center py-3 md:flex-none`}>
                   {saving ? "Scheduling…" : "Schedule meeting"}
@@ -446,7 +504,7 @@ export default function AdminMeetingsPage() {
 }
 
 type UpdateFn = (m: Meeting, body: Record<string, unknown>) => Promise<string | null>;
-type Panel = "" | "time" | "link" | "team" | "cancel";
+type Panel = "" | "time" | "link" | "team" | "guests" | "cancel";
 
 function MeetingCard({
   meeting,
@@ -472,6 +530,7 @@ function MeetingCard({
   const [error, setError] = useState("");
   const [link, setLink] = useState(meeting.meetingLink && isLink(meeting.meetingLink) ? meeting.meetingLink : "");
   const [reason, setReason] = useState("");
+  const [guestDraft, setGuestDraft] = useState<string[]>(meeting.guests || []);
   const [when, setWhen] = useState(() => ({ ...localInputs(start), duration: meeting.duration || 45 }));
   const hot = phase === "live" || phase === "soon";
   const dim = phase === "ended" || phase === "completed" || phase === "cancelled";
@@ -540,6 +599,11 @@ function MeetingCard({
               </p>
             )
           )}
+          {!!meeting.guests?.length && (
+            <p className="mt-1 text-xs text-emerald-50/50">
+              <i className="ti ti-user-plus" aria-hidden /> Guests: {meeting.guests.join(", ")}
+            </p>
+          )}
           {phase === "cancelled" && meeting.cancelReason && <p className="mt-2 text-xs text-red-200/70">Reason: {meeting.cancelReason}</p>}
           {phase === "expired" && <p className="mt-2 text-xs text-amber-100/70">This request&apos;s time passed before it was confirmed. Pick a new time to confirm it, or dismiss it.</p>}
         </div>
@@ -559,6 +623,9 @@ function MeetingCard({
               </button>
               <button onClick={() => setPanel(panel === "time" ? "" : "time")} className={ghost}>
                 <i className="ti ti-calendar-time" aria-hidden /> Other time
+              </button>
+              <button onClick={() => { setGuestDraft(meeting.guests || []); setPanel(panel === "guests" ? "" : "guests"); }} className={ghost}>
+                <i className="ti ti-user-plus" aria-hidden /> Guests{meeting.guests?.length ? ` (${meeting.guests.length})` : ""}
               </button>
               <button onClick={() => setPanel(panel === "cancel" ? "" : "cancel")} className={`${btn} text-emerald-50/50 hover:text-red-200`}>
                 Decline
@@ -600,6 +667,9 @@ function MeetingCard({
                   <i className="ti ti-calendar-time" aria-hidden /> Reschedule
                 </button>
               )}
+              <button onClick={() => { setGuestDraft(meeting.guests || []); setPanel(panel === "guests" ? "" : "guests"); }} className={ghost}>
+                <i className="ti ti-user-plus" aria-hidden /> Guests{meeting.guests?.length ? ` (${meeting.guests.length})` : ""}
+              </button>
               <button onClick={() => setPanel(panel === "team" ? "" : "team")} className={ghost}>
                 <i className="ti ti-users" aria-hidden /> Team{meeting.assignees?.length ? ` (${meeting.assignees.length})` : ""}
               </button>
@@ -659,6 +729,25 @@ function MeetingCard({
             </button>
           </div>
           <p className="text-[11px] text-emerald-50/40">Times are in your timezone ({zoneLabel(viewerZone())}). The client sees them in theirs.</p>
+        </div>
+      )}
+
+      {panel === "guests" && (
+        <div className="mt-3 space-y-2 rounded-2xl border border-emerald-200/12 bg-emerald-950/40 p-3">
+          <GuestInput value={guestDraft} onChange={setGuestDraft} />
+          <div className="flex flex-wrap gap-2">
+            <button disabled={busy} onClick={() => run({ guests: guestDraft })} className={primary}>
+              {busy ? "Saving…" : phase === "requested" ? "Save guests" : "Save & email guests"}
+            </button>
+            <button onClick={() => setPanel("")} className={`${btn} text-emerald-50/60 hover:text-white`}>
+              Close
+            </button>
+          </div>
+          <p className="text-[11px] text-emerald-50/40">
+            {phase === "requested"
+              ? "Guests get their invite when you confirm the meeting."
+              : "New guests get an invite; anyone you remove is told it's cancelled for them."}
+          </p>
         </div>
       )}
 

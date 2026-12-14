@@ -1293,3 +1293,69 @@ test("connecting Google Calendar makes Meet links for client and team meetings",
   delete process.env.GOOGLE_CLIENT_ID;
   delete process.env.GOOGLE_CLIENT_SECRET;
 });
+
+// ---------- outside guests on client meetings ----------
+test("admin can add guests by email: they get invite / new time / cancelled emails", async () => {
+  const sent = [];
+  require("../utils/guestEmail").mailer.send = async (mail) => {
+    sent.push(mail);
+    return true;
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 150));
+  await settle();
+  sent.length = 0;
+
+  const bad = await request(app).post("/api/meetings").set("x-auth-token", admin.token)
+    .send({ client: client.id, title: "x", date: "2031-12-20", time: "10:00", guests: ["not-an-email"] });
+  assert.equal(bad.status, 400);
+  assert.match(bad.body.message, /doesn't look like an email/);
+
+  const mk = await request(app).post("/api/meetings").set("x-auth-token", admin.token).send({
+    client: client.id,
+    title: "Partner intro",
+    date: "2031-12-20",
+    time: "10:00",
+    meetingLink: "https://meet.google.com/par-tner-int",
+    guests: ["Designer@Studio.com", "designer@studio.com", "cto@partner.io", client.email],
+  });
+  assert.equal(mk.status, 201);
+  assert.deepEqual(mk.body.meeting.guests, ["designer@studio.com", "cto@partner.io"], "trimmed, lower-case, no duplicates, not the client");
+  const id = mk.body.meeting._id;
+  await settle();
+  assert.deepEqual(sent.map((m) => m.to).sort(), ["cto@partner.io", "designer@studio.com"], "each guest gets their own email");
+  assert.match(sent[0].subject, /Invitation: Partner intro/);
+  assert.match(sent[0].html, /Join meeting/);
+  assert.match(sent[0].html, /Test Client/, "says who the meeting is with");
+  assert.match(sent[0].attachments[0].content.toString(), /DTSTART:20311220T043000Z/);
+  assert.ok((await meetingMsgs()).some((m) => /Partner intro.*Also joining: designer@studio\.com, cto@partner\.io/.test(m)));
+
+  // add one, remove one
+  sent.length = 0;
+  await request(app).put(`/api/meetings/${id}`).set("x-auth-token", admin.token).send({ guests: ["cto@partner.io", "pm@partner.io"] });
+  await settle();
+  assert.deepEqual(sent.map((m) => `${m.to} ${m.subject.split(":")[0]}`).sort(), ["designer@studio.com Cancelled", "pm@partner.io Invitation"]);
+
+  // move → the guests who stayed get the new time
+  sent.length = 0;
+  await request(app).put(`/api/meetings/${id}`).set("x-auth-token", admin.token).send({ time: "11:30" });
+  await settle();
+  assert.deepEqual(sent.map((m) => m.to).sort(), ["cto@partner.io", "pm@partner.io"]);
+  assert.ok(sent.every((m) => /^New time: Partner intro/.test(m.subject)));
+
+  // client cancels → guests are told
+  sent.length = 0;
+  await request(app).post(`/api/meetings/${id}/cancel`).set("x-auth-token", client.token).send({ reason: "Postponed" });
+  await settle();
+  assert.deepEqual(sent.map((m) => m.to).sort(), ["cto@partner.io", "pm@partner.io"]);
+  assert.match(sent[0].attachments[0].content.toString(), /METHOD:CANCEL/);
+
+  // guests on a request are only emailed once it's confirmed
+  const reqd = await request(app).post("/api/meetings/book").set("x-auth-token", client.token).send({ title: "Ask", date: "2031-12-21", time: "10:00" });
+  sent.length = 0;
+  await request(app).put(`/api/meetings/${reqd.body.meeting._id}`).set("x-auth-token", admin.token).send({ guests: ["lawyer@firm.com"] });
+  await settle();
+  assert.equal(sent.length, 0);
+  await request(app).put(`/api/meetings/${reqd.body.meeting._id}`).set("x-auth-token", admin.token).send({ status: "Confirmed" });
+  await settle();
+  assert.deepEqual(sent.map((m) => m.to), ["lawyer@firm.com"]);
+});

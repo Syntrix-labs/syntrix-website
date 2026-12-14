@@ -108,7 +108,8 @@ async function announceMeeting({ io, meeting, client, scheduler, kind = 'schedul
   const copy = COPY[kind] || COPY.scheduled;
   const d = details(meeting);
   const join = d.link ? ` Join here: ${d.link}` : ' The joining link will be shared here before the meeting.';
-  const message = await tellClient(io, meeting, scheduler, `${copy.chat(meeting, d)}${join}${meeting.notes ? ` Note: ${meeting.notes}` : ''}`);
+  const also = meeting.guests && meeting.guests.length ? ` Also joining: ${meeting.guests.join(', ')}.` : '';
+  const message = await tellClient(io, meeting, scheduler, `${copy.chat(meeting, d)}${join}${also}${meeting.notes ? ` Note: ${meeting.notes}` : ''}`);
 
   const first = escapeHtml(String(client.name || 'there').split(' ')[0]);
   const meetingsPage = `${siteUrl()}/dashboard/meetings`;

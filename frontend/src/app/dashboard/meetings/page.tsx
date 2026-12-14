@@ -271,6 +271,11 @@ function FeaturedMeeting({ meeting, phase, now, onCancel }: { meeting: Meeting; 
         </span>
       </p>
       {other && <p className="mt-1 text-xs text-emerald-50/40">Booked as {other}</p>}
+      {!!meeting.guests?.length && (
+        <p className="mt-1 text-xs text-emerald-50/55">
+          <i className="ti ti-user-plus" aria-hidden /> Also joining: {meeting.guests.join(", ")}
+        </p>
+      )}
 
       {(phase === "upcoming" || phase === "soon") && (
         <div className="mt-5">

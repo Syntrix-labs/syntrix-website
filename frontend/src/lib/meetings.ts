@@ -15,6 +15,8 @@ export type Meeting = {
   notes?: string;
   client?: { _id?: string; name?: string; email?: string };
   assignees?: string[];
+  /** Outside guests (by email) the admin invited too. */
+  guests?: string[];
   /** Real start/end instants, worked out by the server from date + time + timezone. */
   startsAt?: string | null;
   endsAt?: string | null;
